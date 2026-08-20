@@ -1,283 +1,255 @@
-/*
- * Licensed under the EUPL, Version 1.2 or – as soon they will be approved by
- * the European Commission - subsequent versions of the EUPL (the "Licence");
- * You may not use this work except in compliance with the Licence.
- * You may obtain a copy of the Licence at:
- *
- *   https://joinup.ec.europa.eu/software/page/eupl
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the Licence is distributed on an "AS IS" basis,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the Licence for the specific language governing permissions and
- * limitations under the Licence.
- *
- */
+package no.rutebanken.marduk.otp;
 
-package no.rutebanken.marduk.routes.otp.otp2;
-
-import no.rutebanken.marduk.Constants;
-import no.rutebanken.marduk.graph.Otp2GraphControlService;
-import no.rutebanken.marduk.kubernetes.KubernetesJobTimeoutException;
-import no.rutebanken.marduk.routes.BaseRouteBuilder;
-import no.rutebanken.marduk.routes.otp.OtpGraphBuilderProcessor;
+import no.rutebanken.marduk.batch.BatchRunner;
+import no.rutebanken.marduk.batch.BatchedRequests;
+import no.rutebanken.marduk.domain.BlobStoreFiles;
+import no.rutebanken.marduk.pipeline.MardukMdc;
+import no.rutebanken.marduk.pipeline.MardukMessage;
+import no.rutebanken.marduk.routes.otp.otp2.Otp2NetexGraphBuilder;
 import no.rutebanken.marduk.routes.status.JobEvent;
-import org.apache.camel.Exchange;
-import org.apache.camel.LoggingLevel;
-import org.apache.camel.builder.PredicateBuilder;
-import org.apache.camel.processor.aggregate.GroupedMessageAggregationStrategy;
-import org.springframework.beans.factory.annotation.Autowired;
+import no.rutebanken.marduk.routes.status.JobEventPublisher;
+import no.rutebanken.marduk.services.MardukInternalBlobStoreService;
+import no.rutebanken.marduk.services.OtpGraphsBlobStoreService;
+import no.rutebanken.marduk.services.OtpReportBlobStoreService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
-import java.util.UUID;
-
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import static no.rutebanken.marduk.Constants.CHOUETTE_REFERENTIAL;
-import static no.rutebanken.marduk.Constants.FILE_HANDLE;
 import static no.rutebanken.marduk.Constants.OTP2_GRAPH_OBJ_PREFIX;
-import static no.rutebanken.marduk.Constants.OTP_BUILD_CANDIDATE;
-import static no.rutebanken.marduk.Constants.OTP_GRAPH_VERSION;
-import static no.rutebanken.marduk.Constants.OTP_REMOTE_WORK_DIR;
-import static no.rutebanken.marduk.Constants.TARGET_CONTAINER;
-import static no.rutebanken.marduk.Constants.TARGET_FILE_HANDLE;
-import static no.rutebanken.marduk.Constants.TARGET_FILE_PARENT;
-import static no.rutebanken.marduk.Constants.TIMESTAMP;
+import static no.rutebanken.marduk.Constants.OTP2_GRAPH_REPORT_INDEX_FILE;
+import static no.rutebanken.marduk.Constants.OTP2_NETEX_GRAPH_DIR;
 
 /**
- * Build remotely a full OTP graph (containing OSM data, elevation data and NeTEx data).
+ * Builds the full OTP2 graph: the street graph loaded back in, plus every provider's transit data.
+ *
+ * <p>Replaces {@code Otp2NetexGraphRouteBuilder}. The two queues it consumed are now
+ * {@link Otp2NetexGraphBuildConsumer} and {@link Otp2NetexGraphCandidateBuildConsumer}, which record a
+ * request and return; this serves whatever has accumulated.
+ *
+ * <p>A candidate build skips the merged NeTEx export, does not move the {@code current-otp2} pointer and does
+ * not publish a build report - it exists to find out whether a new graph builder can build at all. That is
+ * what the {@code RutebankenOtpBuildCandidate} exchange property decided.
  */
 @Component
-public class Otp2NetexGraphRouteBuilder extends BaseRouteBuilder {
+public class Otp2NetexGraphBuild {
 
-    private static final String PROP_MESSAGES = "RutebankenPropMessages";
-
-    private static final String PROP_STATUS = "RutebankenGraphBuildStatus";
-
-    private static final String PUBLISHED_GRAPH_PATH_PROPERTY = "RutebankenPublishedGraphPath";
-
-    private static final String PROP_GRAPH_PROMOTION = "RutebankenGraphPromotion";
+    /** Batch kinds. The two aggregations were separate, so they stay separate here. */
+    public static final String KIND = "otp2-netex-graph";
+    public static final String CANDIDATE_KIND = "otp2-netex-graph-candidate";
 
     /**
-     * Id of the processor promoting the built graph, for tests.
+     * Both kinds, so a production build and a candidate build cannot overlap - they share the merged NeTEx
+     * export and the versioned graph pointer. Named after the route both aggregate controllers were
+     * registered under, which is what serialised them under Camel.
      */
-    static final String PROMOTE_GRAPH_PROCESSOR_ID = "otp2-graph-promote";
+    public static final String EXCLUSION_GROUP = "otp2-remote-netex-graph-build";
 
-    @Value("${otp.graph.blobstore.subdirectory:graphs}")
-    private String blobStoreSubdirectory;
+    private static final Logger LOGGER = LoggerFactory.getLogger(Otp2NetexGraphBuild.class);
 
-    @Value("${blobstore.gcs.graphs.container.name:otp-graphs}")
-    private String otpGraphsBucketName;
+    private final BatchRunner batchRunner;
+    private final Otp2NetexGraphBuilder graphBuilder;
+    private final Otp2MergedNetexExport mergedNetexExport;
+    private final MardukInternalBlobStoreService internalBlobStore;
+    private final OtpGraphsBlobStoreService otpGraphsBlobStore;
+    private final OtpReportBlobStoreService otpReportBlobStore;
+    private final Otp2GraphWorkDirectory workDirectory;
+    private final JobEventPublisher jobEvents;
+    private final String otpGraphsBucketName;
+    private final String otpReportContainerName;
+    private final String otpGraphCurrentFile;
+    private final boolean scheduleEnabled;
 
-    @Value("${otp2.graph.promotion.max.redeliveries:2}")
-    private int promotionMaxRedeliveries;
-
-    @Value("${otp2.graph.promotion.redelivery.delay:10000}")
-    private long promotionRedeliveryDelay;
-
-    @Value("${otp.graph.build.remote.work.dir.cleanup:true}")
-    private boolean deleteOtpRemoteWorkDir;
-
-    @Value("${blobstore.gcs.otpreport.container.name}")
-    String otpReportContainerName;
-
-    @Autowired
-    private Otp2NetexGraphBuilder otp2NetexGraphBuilder;
-
-    @Autowired
-    private Otp2GraphControlService otp2GraphControlService;
-
-    @Override
-    public void configure() throws Exception {
-        super.configure();
-
-
-        // the job is deleted on timeout, so a redelivery rebuilds from scratch instead of reattaching to it
-        onException(KubernetesJobTimeoutException.class)
-                .maximumRedeliveries(0);
-
-        singletonFrom("google-pubsub:{{marduk.pubsub.project.id}}:Otp2GraphBuildQueue?maxAckExtensionPeriod=14400").autoStartup("{{otp2.graph.build.autoStartup:true}}")
-                .process(this::removeSynchronizationForAggregatedExchange)
-                .aggregate(new GroupedMessageAggregationStrategy()).constant(true).completionSize(100).aggregateController(idleRouteAggregationMonitor.getAggregateControllerForRoute("otp2-remote-netex-graph-build"))
-                .process(this::addSynchronizationForAggregatedExchange)
-                .process(this::setNewCorrelationId)
-                .log(LoggingLevel.INFO, correlation() + "Aggregated ${exchangeProperty.CamelAggregatedSize} OTP2 graph building requests (aggregation completion triggered by ${exchangeProperty.CamelAggregatedCompletedBy}).")
-                .to("direct:remoteBuildOtp2Graph")
-                .routeId("otp2-graph-build");
-
-        singletonFrom("google-pubsub:{{marduk.pubsub.project.id}}:Otp2GraphCandidateBuildQueue?maxAckExtensionPeriod=14400").autoStartup("{{otp2.graph.build.autoStartup:true}}")
-                .process(this::removeSynchronizationForAggregatedExchange)
-                .aggregate(new GroupedMessageAggregationStrategy()).constant(true).completionSize(100).aggregateController(idleRouteAggregationMonitor.getAggregateControllerForRoute("otp2-remote-netex-graph-build"))
-                .process(this::addSynchronizationForAggregatedExchange)
-                .process(this::setNewCorrelationId)
-                .setProperty(OTP_BUILD_CANDIDATE, simple("true", Boolean.class))
-                .log(LoggingLevel.INFO, correlation() + "Aggregated ${exchangeProperty.CamelAggregatedSize} OTP2 graph candidate building requests (aggregation completion triggered by ${exchangeProperty.CamelAggregatedCompletedBy}).")
-                .to("direct:remoteBuildOtp2Graph")
-                .routeId("otp2-graph-candidate-build");
-
-        from("direct:remoteBuildOtp2Graph")
-                .setProperty(PROP_MESSAGES, simple("${body}"))
-                .setProperty(TIMESTAMP, simple("${date:now:yyyyMMddHHmmssSSS}"))
-                .to("direct:sendOtp2NetexGraphBuildStartedEventsInNewTransaction")
-                .setProperty(OTP_REMOTE_WORK_DIR, simple(blobStoreSubdirectory + "/work/" + UUID.randomUUID() + "/${exchangeProperty." + TIMESTAMP + "}"))
-                .log(LoggingLevel.INFO, getClass().getName(), correlation() + "Starting OTP2 graph building in remote directory ${exchangeProperty." + OTP_REMOTE_WORK_DIR + "}.")
-
-                .choice()
-                .when(PredicateBuilder.not(exchangeProperty(OTP_BUILD_CANDIDATE)))
-                .to("direct:otp2ExportMergedNetex")
-                .end()
-
-                .to("direct:remoteBuildOtp2NetexGraphAndSendStatus")
-                .to("direct:remoteOtp2GraphPublishing")
-                .log(LoggingLevel.INFO, getClass().getName(), correlation() + "Done with OTP2 graph building route.")
-                .routeId("otp2-remote-netex-graph-build");
-
-        from("direct:remoteBuildOtp2NetexGraphAndSendStatus")
-                .log(LoggingLevel.INFO, correlation() + "Building OTP2 graph...")
-                .doTry()
-                .to("direct:remoteBuildOtp2NetexGraph")
-                .setProperty(PROP_STATUS, constant(JobEvent.State.OK))
-                .to("direct:sendStatusForOtp2NetexJobs")
-                .doCatch(Exception.class)
-                .log(LoggingLevel.ERROR, correlation() + "OTP2 Graph building failed: ${exception.message} stacktrace: ${exception.stacktrace}")
-                .process(e -> JobEvent.systemJobBuilder(e).jobDomain(JobEvent.JobDomain.GRAPH).action(JobEvent.TimetableAction.OTP2_BUILD_GRAPH).state(JobEvent.State.FAILED).correlationId(e.getProperty(TIMESTAMP, String.class)).build()).to("direct:updateStatus")
-                .setProperty(PROP_STATUS, constant(JobEvent.State.FAILED))
-                .to("direct:sendStatusForOtp2NetexJobs")
-                .to("direct:remoteOtp2CleanUp")
-                .stop()
-                .end()
-                .routeId("otp2-remote-netex-graph-build-and-send-status");
-
-        from("direct:remoteBuildOtp2NetexGraph")
-                .process(new OtpGraphBuilderProcessor(otp2NetexGraphBuilder))
-                .to(logDebugShowAll())
-                .log(LoggingLevel.INFO, correlation() + "Done building new OTP2 graph.")
-                .routeId("otp2-remote-netex-graph-build-otp");
-
-        from("direct:remoteOtp2GraphPublishing")
-                .setHeader(Constants.FILE_PREFIX, simple("${exchangeProperty." + OTP_REMOTE_WORK_DIR + "}/" + OTP2_GRAPH_OBJ_PREFIX))
-                .to("direct:findInternalBlob")
-                .validate(body().isNotNull())
-                .log(LoggingLevel.INFO, correlation() + "Found OTP2 graph named ${body.fileNameOnly} matching file prefix ${header." + Constants.FILE_PREFIX + "}")
-
-                // copy the new graph from the OTP remote work directory to the graphs directory in GCS
-                .process(new Otp2NetexGraphPublishingProcessor(otpGraphsBucketName))
-                .to("direct:copyInternalBlobToAnotherBucket")
-                .log(LoggingLevel.INFO, correlation() + "Done copying new OTP2 graph: ${header." + FILE_HANDLE + "}")
-
-                .setProperty(PUBLISHED_GRAPH_PATH_PROPERTY, header(TARGET_FILE_HANDLE))
-
-                // copy the graph build report of a production build, so that it is available even if the graph is not
-                // promoted. A failure to copy it does not block the promotion: the report is not critical
-                .choice()
-                .when(PredicateBuilder.not(exchangeProperty(OTP_BUILD_CANDIDATE)))
-                .to("direct:remoteCopyVersionedOtp2GraphBuildReport")
-                .end()
-
-                .to("direct:promoteOtp2Graph")
-                .log(LoggingLevel.INFO, correlation() + "OTP2 graph ${exchangeProperty." + PUBLISHED_GRAPH_PATH_PROPERTY + "} promotion: ${exchangeProperty." + PROP_GRAPH_PROMOTION + "}")
-
-                .process(e -> JobEvent.systemJobBuilder(e).jobDomain(JobEvent.JobDomain.GRAPH).action(JobEvent.TimetableAction.OTP2_BUILD_GRAPH).state(graphBuildState(e)).correlationId(e.getProperty(TIMESTAMP, String.class)).build())
-                .to("direct:updateStatus")
-                .to("direct:remoteOtp2CleanUp")
-                .routeId("otp2-remote-netex-graph-publish");
-
-        // make the new graph the current graph: copy it to the stable name loaded by the OTP instances and record it
-        // in the pointer file (and the report index and root pointer file for a production build), unless the
-        // serialization version is pinned, a more recent graph is current, or this is a candidate build of a
-        // serialization version whose current graph is a production build.
-        // The promotion is cheap compared to the build: it is retried on its own, and a persistent failure leaves the
-        // graph published but not current (available for rollout) instead of failing the publication, which would
-        // rebuild the graph from scratch. The graph build is then reported as failed.
-        from("direct:promoteOtp2Graph")
-                .onException(Exception.class)
-                    .maximumRedeliveries(promotionMaxRedeliveries)
-                    .redeliveryDelay(promotionRedeliveryDelay)
-                    .useExponentialBackOff()
-                    // the publication continues after the failed promotion
-                    .continued(true)
-                    .log(LoggingLevel.ERROR, correlation() + "The promotion of the OTP2 graph ${exchangeProperty." + PUBLISHED_GRAPH_PATH_PROPERTY + "} failed, the graph is published but not current: ${exception.message} stacktrace: ${exception.stacktrace}")
-                    .process(this::recordPromotionFailure)
-                .end()
-                .process(this::promoteGraph).id(PROMOTE_GRAPH_PROCESSOR_ID)
-                .routeId("otp2-graph-promotion");
-
-        // the copy is retried by the error handler of the blob store route: a persistent failure leaves the build
-        // without a report and the publication continues. A doTry is needed: the blob store route exhausts the
-        // redeliveries, and an exhausted exception is not handled again by an onException of this route
-        from("direct:remoteCopyVersionedOtp2GraphBuildReport")
-                .process(e -> {
-                    e.getIn().setHeader(Exchange.FILE_PARENT, e.getProperty(OTP_REMOTE_WORK_DIR, String.class) + "/report");
-                    e.getIn().setHeader(TARGET_CONTAINER, otpReportContainerName);
-                    e.getIn().setHeader(TARGET_FILE_PARENT, e.getProperty(OTP_GRAPH_VERSION, String.class));
-                })
-                .log(LoggingLevel.INFO, correlation() + "Copying OTP2 graph build reports to gs://${header." + TARGET_CONTAINER + "}/${header." + TARGET_FILE_PARENT + "}")
-                .doTry()
-                    .to("direct:copyAllInternalBlobs")
-                    .log(LoggingLevel.INFO, correlation() + "Done copying OTP2 graph build reports.")
-                .doCatch(Exception.class)
-                    .log(LoggingLevel.WARN, correlation() + "Failed to copy the OTP2 graph build reports to gs://${header." + TARGET_CONTAINER + "}/${header." + TARGET_FILE_PARENT + "}, the graph is published without a report: ${exception.message} stacktrace: ${exception.stacktrace}")
-                .end()
-                .routeId("otp2-remote-graph-build-report-versioned-upload");
-
-        from("direct:remoteOtp2CleanUp")
-                .choice()
-                .when(constant(deleteOtpRemoteWorkDir))
-                .setHeader(Exchange.FILE_PARENT, exchangeProperty(OTP_REMOTE_WORK_DIR))
-                .log(LoggingLevel.INFO, getClass().getName(), correlation() + "Deleting OTP2 remote work directory ${header." + Exchange.FILE_PARENT + "} ...")
-                .to("direct:deleteAllInternalBlobsInFolder")
-                .log(LoggingLevel.INFO, getClass().getName(), correlation() + "Deleted OTP2 remote work directory ${header." + Exchange.FILE_PARENT + "}")
-                .end()
-                .routeId("otp2-remote-graph-cleanup");
-
-        from("direct:sendOtp2NetexGraphBuildStartedEventsInNewTransaction")
-
-                .process(e -> JobEvent.systemJobBuilder(e).jobDomain(JobEvent.JobDomain.GRAPH).action(JobEvent.TimetableAction.OTP2_BUILD_GRAPH).state(JobEvent.State.STARTED).correlationId(e.getProperty(TIMESTAMP, String.class)).build()).to("direct:updateStatus")
-                .setProperty(PROP_STATUS, constant(JobEvent.State.STARTED))
-                .to("direct:sendStatusForOtp2NetexJobs")
-                .routeId("otp2-netex-graph-send-started-events");
-
-        from("direct:sendStatusForOtp2NetexJobs")
-                .doTry() // <- doTry seems necessary for correct transactional handling. not sure why...
-                .split().exchangeProperty(PROP_MESSAGES)
-                .filter(simple("${headers[" + CHOUETTE_REFERENTIAL + "]}"))
-                .process(e -> {
-                    JobEvent.State state = e.getProperty(PROP_STATUS, JobEvent.State.class);
-                    JobEvent.providerJobBuilder(e).timetableAction(JobEvent.TimetableAction.OTP2_BUILD_GRAPH).state(state).build();
-                })
-                .to("direct:updateStatus")
-                .routeId("otp2-netex-graph-send-status-for-timetable-jobs");
-
-    }
-
-    private void promoteGraph(Exchange e) {
-        Otp2GraphControlService.Promotion promotion = otp2GraphControlService.promoteBuiltGraph(
-                e.getProperty(PUBLISHED_GRAPH_PATH_PROPERTY, String.class),
-                e.getIn().getHeader(Constants.GRAPH_COMPATIBILITY_VERSION, String.class),
-                isCandidateBuild(e),
-                e.getProperty(OTP_GRAPH_VERSION, String.class));
-        e.setProperty(PROP_GRAPH_PROMOTION, promotion);
-    }
-
-    private void recordPromotionFailure(Exchange e) {
-        e.setProperty(PROP_GRAPH_PROMOTION, Otp2GraphControlService.Promotion.FAILED);
-        otp2GraphControlService.recordPromotionFailure(
-                e.getProperty(PUBLISHED_GRAPH_PATH_PROPERTY, String.class),
-                e.getIn().getHeader(Constants.GRAPH_COMPATIBILITY_VERSION, String.class),
-                e.getProperty(Exchange.EXCEPTION_CAUGHT, Exception.class));
+    public Otp2NetexGraphBuild(
+            BatchRunner batchRunner,
+            Otp2NetexGraphBuilder graphBuilder,
+            Otp2MergedNetexExport mergedNetexExport,
+            MardukInternalBlobStoreService internalBlobStore,
+            OtpGraphsBlobStoreService otpGraphsBlobStore,
+            OtpReportBlobStoreService otpReportBlobStore,
+            Otp2GraphWorkDirectory workDirectory,
+            JobEventPublisher jobEvents,
+            @Value("${blobstore.gcs.graphs.container.name:otp-graphs}") String otpGraphsBucketName,
+            @Value("${blobstore.gcs.otpreport.container.name}") String otpReportContainerName,
+            @Value("${otp2.graph.current.file:current-otp2}") String otpGraphCurrentFile,
+            @Value("${otp2.graph.build.autoStartup:true}") boolean scheduleEnabled) {
+        this.batchRunner = batchRunner;
+        this.graphBuilder = graphBuilder;
+        this.mergedNetexExport = mergedNetexExport;
+        this.internalBlobStore = internalBlobStore;
+        this.otpGraphsBlobStore = otpGraphsBlobStore;
+        this.otpReportBlobStore = otpReportBlobStore;
+        this.workDirectory = workDirectory;
+        this.jobEvents = jobEvents;
+        this.otpGraphsBucketName = otpGraphsBucketName;
+        this.otpReportContainerName = otpReportContainerName;
+        this.otpGraphCurrentFile = otpGraphCurrentFile;
+        this.scheduleEnabled = scheduleEnabled;
     }
 
     /**
-     * A graph whose promotion failed is published, but neither production nor the OTP instances of its serialization
-     * version use it: the graph build is reported as failed. A graph that is deliberately not promoted (pinned
-     * serialization version, more recent current graph, candidate build) is a successful build.
+     * Five seconds, matching how often {@code quartz://marduk/checkAggregation} poked the idle-route check
+     * that completed the aggregation. {@code fixedDelay} rather than {@code fixedRate}, so a tick never
+     * starts while a build from the previous one is still running.
+     *
+     * <p>{@code autoStartup} gates the schedule and nothing else, so the admin endpoint that publishes a
+     * build request still works and the request waits until the schedule is switched back on.
      */
-    private static JobEvent.State graphBuildState(Exchange e) {
-        return e.getProperty(PROP_GRAPH_PROMOTION) == Otp2GraphControlService.Promotion.FAILED ? JobEvent.State.FAILED : JobEvent.State.OK;
+    @Scheduled(fixedDelayString = "${otp2.graph.build.batch.interval.ms:5000}", scheduler = "graphBuildScheduler")
+    void buildOnSchedule() {
+        runBatch(KIND, false);
     }
 
-    private static boolean isCandidateBuild(Exchange e) {
-        return Boolean.TRUE.equals(e.getProperty(OTP_BUILD_CANDIDATE, Boolean.class));
+    @Scheduled(fixedDelayString = "${otp2.graph.build.batch.interval.ms:5000}", scheduler = "graphBuildScheduler")
+    void buildCandidateOnSchedule() {
+        runBatch(CANDIDATE_KIND, true);
     }
 
+    /**
+     * Claims and serves one batch.
+     *
+     * <p>Over the whole batch, not just its newest request: the build reports status per provider for
+     * <em>every</em> request in it, which is what {@code direct:sendStatusForOtp2NetexJobs} did by splitting
+     * the aggregated message list.
+     */
+    private void runBatch(String kind, boolean candidate) {
+        if (!scheduleEnabled) {
+            return;
+        }
+        batchRunner.runOverWholeBatch(EXCLUSION_GROUP, kind, batch -> build(batch, candidate));
+    }
 
+    /**
+     * Builds one graph for the whole batch.
+     *
+     * <p>A build that fails is reported as FAILED and returns, so its requests are consumed rather than
+     * retried - the route's {@code doCatch(Exception)} followed by {@code stop()}. A failure anywhere else,
+     * in the merged export or in publishing the finished graph, propagates and the batch is retried on the
+     * next tick, which is also what the route did by leaving those steps outside the {@code doTry}.
+     */
+    void build(BatchedRequests.Batch batch, boolean candidate) {
+        // The batch's own message, not one of its requests: the graph job and the log lines belong to the
+        // batch, while every request in it keeps the correlation id its provider's job was reported under.
+        MardukMessage request = batch.aggregate();
+        MardukMdc.set(request);
+
+        String timestamp = Otp2GraphWorkDirectory.timestamp();
+        reportGraphJob(request, timestamp, JobEvent.State.STARTED);
+        reportProviderJobs(batch, JobEvent.State.STARTED);
+
+        String workDir = workDirectory.path(timestamp);
+        LOGGER.info("Starting OTP2 graph building in remote directory {}.", workDir);
+
+        if (!candidate && !mergedNetexExport.export(request)) {
+            // No stop place export, so there is nothing to build a graph from. The route's .stop() aborted
+            // here too, which leaves the graph job reported as STARTED and never concluded.
+            return;
+        }
+
+        LOGGER.info("Building OTP2 graph...");
+        try {
+            graphBuilder.build(workDir, timestamp, candidate);
+            LOGGER.info("Done building new OTP2 graph.");
+            reportProviderJobs(batch, JobEvent.State.OK);
+        } catch (RuntimeException e) {
+            LOGGER.error("OTP2 Graph building failed: {}", e.getMessage(), e);
+            reportGraphJob(request, timestamp, JobEvent.State.FAILED);
+            reportProviderJobs(batch, JobEvent.State.FAILED);
+            workDirectory.delete(workDir);
+            return;
+        }
+
+        publish(request, candidate, timestamp, workDir);
+        LOGGER.info("Done with OTP2 graph building.");
+    }
+
+    private void publish(MardukMessage request, boolean candidate, String timestamp, String workDir) {
+        String filePrefix = workDir + "/" + OTP2_GRAPH_OBJ_PREFIX;
+        BlobStoreFiles.File built = internalBlobStore.findBlob(filePrefix);
+        if (built == null) {
+            throw new IllegalStateException("No OTP2 graph matching the file prefix " + filePrefix);
+        }
+        LOGGER.info("Found OTP2 graph named {} matching file prefix {}", built.getFileNameOnly(), filePrefix);
+
+        Otp2GraphPublishing.NetexGraph paths =
+                Otp2GraphPublishing.netexGraph(workDir, timestamp, built.getFileNameOnly());
+        internalBlobStore.copyBlobToAnotherBucket(paths.builtPath(), otpGraphsBucketName, paths.publishedPath());
+        LOGGER.info("Done copying new OTP2 graph: {}", paths.builtPath());
+
+        String versionedCurrentFile =
+                OTP2_NETEX_GRAPH_DIR + "/" + paths.compatibilityVersion() + "/" + otpGraphCurrentFile;
+        writeGraphPointer(versionedCurrentFile, paths.publishedPath());
+        LOGGER.info("Done uploading reference to versioned current OTP2graph: {}", versionedCurrentFile);
+
+        if (!candidate) {
+            LOGGER.info("Uploading reference to current OTP2 graph: {}", otpGraphCurrentFile);
+            writeGraphPointer(otpGraphCurrentFile, paths.publishedPath());
+            LOGGER.info("Done uploading reference to current OTP2 graph: {}", otpGraphCurrentFile);
+
+            copyBuildReport(workDir, paths.reportVersion());
+            writeCurrentReportPage(paths.reportVersion());
+            LOGGER.info("Done uploading OTP2 graph build reports.");
+        }
+
+        reportGraphJob(request, timestamp, JobEvent.State.OK);
+        workDirectory.delete(workDir);
+    }
+
+    /** A pointer file whose whole content is the path of the graph it points at. */
+    private void writeGraphPointer(String name, String graphPath) {
+        otpGraphsBlobStore.uploadBlob(
+                name, new ByteArrayInputStream(graphPath.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private void copyBuildReport(String workDir, String reportVersion) {
+        LOGGER.info("Copying OTP2 graph build reports to gs://{}/{}", otpReportContainerName, reportVersion);
+        internalBlobStore.copyAllBlobs(workDir + "/report", otpReportContainerName, reportVersion);
+        LOGGER.info("Done copying OTP2 graph build reports.");
+    }
+
+    private void writeCurrentReportPage(String reportVersion) {
+        LOGGER.info("Uploading OTP graph build reports current version.");
+        otpReportBlobStore.uploadHtmlBlob(OTP2_GRAPH_REPORT_INDEX_FILE, redirectPage(reportVersion));
+    }
+
+    private InputStream redirectPage(String version) {
+        String url = "http://" + otpReportContainerName + "/" + version + "/index.html";
+        String html = """
+                <html>
+                <head>
+                    <meta http-equiv="refresh" content="0; url=%s" />
+                </head>
+                </html>""".formatted(url);
+        return new ByteArrayInputStream(html.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** The graph job's correlation id is the build timestamp, not the request's. */
+    private void reportGraphJob(MardukMessage request, String timestamp, JobEvent.State state) {
+        jobEvents.reportSystemJob(request, builder -> builder
+                .jobDomain(JobEvent.JobDomain.GRAPH)
+                .action(JobEvent.TimetableAction.OTP2_BUILD_GRAPH)
+                .state(state)
+                .correlationId(timestamp));
+    }
+
+    /**
+     * Reports the build against every request that came from a provider's import, so an operator sees their
+     * dataset reach the graph. A request with no referential - an admin-triggered build, or one following a
+     * base graph build - is not a provider's job and is skipped, as the route's filter did.
+     */
+    private void reportProviderJobs(BatchedRequests.Batch batch, JobEvent.State state) {
+        for (MardukMessage request : batch.requests()) {
+            if (request.getHeader(CHOUETTE_REFERENTIAL) == null) {
+                continue;
+            }
+            jobEvents.reportProviderJob(request, builder -> builder
+                    .timetableAction(JobEvent.TimetableAction.OTP2_BUILD_GRAPH)
+                    .state(state));
+        }
+    }
 }
