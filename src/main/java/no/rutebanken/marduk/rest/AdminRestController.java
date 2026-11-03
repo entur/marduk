@@ -6,7 +6,15 @@ import no.rutebanken.marduk.chouette.ChouetteJobCleanup;
 import no.rutebanken.marduk.chouette.ChouetteJobs;
 import no.rutebanken.marduk.chouette.ChouetteValidationTriggers;
 import no.rutebanken.marduk.domain.BlobStoreFiles;
+import no.rutebanken.marduk.domain.OtpGraphControlStatus;
+import no.rutebanken.marduk.domain.OtpGraphPinRequest;
+import no.rutebanken.marduk.domain.OtpGraphPinResult;
+import no.rutebanken.marduk.domain.OtpGraphRolloutRequest;
+import no.rutebanken.marduk.domain.OtpGraphRolloutResult;
+import no.rutebanken.marduk.domain.OtpGraphVersions;
 import no.rutebanken.marduk.domain.OtpGraphsInfo;
+import no.rutebanken.marduk.exceptions.GraphControlException;
+import no.rutebanken.marduk.graph.Otp2GraphControlService;
 import no.rutebanken.marduk.osm.OsmMapFetcher;
 import no.rutebanken.marduk.otp.OtpGraphs;
 import no.rutebanken.marduk.pipeline.MardukMdc;
@@ -14,6 +22,8 @@ import no.rutebanken.marduk.pipeline.MardukMessage;
 import no.rutebanken.marduk.pubsub.MardukPubSubPublisher;
 import no.rutebanken.marduk.pubsub.MardukQueues;
 import no.rutebanken.marduk.repository.ProviderRepository;
+import no.rutebanken.marduk.netex.NetexDsjBackfill;
+import no.rutebanken.marduk.netex.NetexDsjExportConfig;
 import no.rutebanken.marduk.rest.openapi.model.UploadResult;
 import no.rutebanken.marduk.routes.chouette.json.JobResponse;
 import no.rutebanken.marduk.routes.status.JobEvent;
@@ -28,6 +38,8 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.InputStreamResource;
 import org.springframework.core.io.Resource;
+import org.springframework.dao.PessimisticLockingFailureException;
+import org.springframework.dao.QueryTimeoutException;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.util.MultiValueMap;
@@ -43,6 +55,7 @@ import org.springframework.web.multipart.MultipartFile;
 import java.io.InputStream;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 import static no.rutebanken.marduk.Constants.CHOUETTE_JOB_STATUS_JOB_VALIDATION_LEVEL;
 import static no.rutebanken.marduk.Constants.CHOUETTE_REFERENTIAL;
@@ -101,6 +114,11 @@ public class AdminRestController {
     private static final String OTP2_BASE_GRAPH_TYPE = "otp2_base";
     private static final String OTP2_NETEX_GRAPH_TYPE = "otp2_netex";
 
+    private static final String GRAPH_CONTROL_CONFLICT_MESSAGE =
+            "Another graph control operation or graph publication is in progress";
+    private static final int DEFAULT_GRAPH_VERSIONS_LIMIT = 20;
+    private static final int DEFAULT_SERIALIZATION_VERSIONS_LIMIT = 5;
+
     private final MardukAuthorizationService authorizationService;
     private final UsernameService usernameService;
     private final ProviderRepository providerRepository;
@@ -115,6 +133,9 @@ public class AdminRestController {
     private final ChouetteValidationTriggers validationTriggers;
     private final OsmMapFetcher osmMapFetcher;
     private final OtpGraphs otpGraphs;
+    private final Otp2GraphControlService otp2GraphControlService;
+    private final NetexDsjExportConfig netexDsjExportConfig;
+    private final NetexDsjBackfill netexDsjBackfill;
     private final boolean duplicateFilterWeb;
     private final boolean duplicateFilterRest;
     private final boolean httpImportEnabled;
@@ -133,6 +154,9 @@ public class AdminRestController {
             ChouetteValidationTriggers validationTriggers,
             OsmMapFetcher osmMapFetcher,
             OtpGraphs otpGraphs,
+            Otp2GraphControlService otp2GraphControlService,
+            NetexDsjExportConfig netexDsjExportConfig,
+            NetexDsjBackfill netexDsjBackfill,
             @Value("${duplicate.filter.web:true}") boolean duplicateFilterWeb,
             @Value("${duplicate.filter.rest:true}") boolean duplicateFilterRest,
             @Value("${netex.import.http.autoStartup:true}") boolean httpImportEnabled,
@@ -151,6 +175,9 @@ public class AdminRestController {
         this.validationTriggers = validationTriggers;
         this.osmMapFetcher = osmMapFetcher;
         this.otpGraphs = otpGraphs;
+        this.otp2GraphControlService = otp2GraphControlService;
+        this.netexDsjExportConfig = netexDsjExportConfig;
+        this.netexDsjBackfill = netexDsjBackfill;
         this.duplicateFilterWeb = duplicateFilterWeb;
         this.duplicateFilterRest = duplicateFilterRest;
         this.httpImportEnabled = httpImportEnabled;
@@ -237,6 +264,19 @@ public class AdminRestController {
         return accepted();
     }
 
+    /**
+     * Distributes the current NeTEx export of every provider to the legacy (NeTEx 1.15 structure) and new
+     * (NeTEx 1.16 structure) DatedServiceJourney export folders, then regenerates the Norway aggregated exports.
+     * Fire and forget: the downgrade of a large dataset takes longer than the HTTP request timeout.
+     */
+    @PostMapping("/services/timetable_admin/export/netex/dsj")
+    public ResponseEntity<String> exportNetexDsjForAllProviders() {
+        MardukMessage message = adminRequest();
+        LOGGER.info("Distribute NeTEx exports of all providers to the DatedServiceJourney export folders");
+        netexDsjBackfill.startDistributingAll(message);
+        return accepted();
+    }
+
     @PostMapping("/services/timetable_admin/routing_graph/build_base")
     public ResponseEntity<String> buildBaseGraph() {
         MardukMessage message = adminRequest();
@@ -279,6 +319,50 @@ public class AdminRestController {
         return otpGraphs.list();
     }
 
+    @GetMapping("/services/timetable_admin/routing_graph/control")
+    public OtpGraphControlStatus graphControlStatus() {
+        adminRequest();
+        return graphControlOperation(otp2GraphControlService::status);
+    }
+
+    @GetMapping("/services/timetable_admin/routing_graph/versions")
+    public OtpGraphVersions graphVersions(
+            @RequestParam(name = "limit", required = false) String rawLimit,
+            @RequestParam(name = "serializationVersions", required = false) String rawSerializationVersions) {
+        adminRequest();
+        int limit = intParam("limit", rawLimit, DEFAULT_GRAPH_VERSIONS_LIMIT);
+        int serializationVersions =
+                intParam("serializationVersions", rawSerializationVersions, DEFAULT_SERIALIZATION_VERSIONS_LIMIT);
+        return graphControlOperation(() -> otp2GraphControlService.versions(limit, serializationVersions));
+    }
+
+    @PostMapping("/services/timetable_admin/routing_graph/rollout")
+    public OtpGraphRolloutResult rolloutGraph(@RequestBody(required = false) OtpGraphRolloutRequest request) {
+        String username = adminRequest().getHeader(USERNAME, String.class);
+        LOGGER.info("Rollout of an OTP2 graph requested by {}", username);
+        OtpGraphRolloutRequest body = requiredBody(request);
+        return graphControlOperation(() -> otp2GraphControlService.rollout(
+                singleLine(body.graph()), body.pin(), body.reason(), username));
+    }
+
+    @PostMapping("/services/timetable_admin/routing_graph/pin")
+    public OtpGraphPinResult pinGraph(@RequestBody(required = false) OtpGraphPinRequest request) {
+        String username = adminRequest().getHeader(USERNAME, String.class);
+        LOGGER.info("Pinning of the current OTP2 graph requested by {}", username);
+        OtpGraphPinRequest body = requiredBody(request);
+        return graphControlOperation(() -> otp2GraphControlService.pin(
+                singleLine(body.serializationId()), body.reason(), username));
+    }
+
+    @PostMapping("/services/timetable_admin/routing_graph/unpin")
+    public OtpGraphPinResult unpinGraph(@RequestBody(required = false) OtpGraphPinRequest request) {
+        String username = adminRequest().getHeader(USERNAME, String.class);
+        LOGGER.info("Unpinning of an OTP2 graph requested by {}", username);
+        OtpGraphPinRequest body = requiredBody(request);
+        return graphControlOperation(() -> otp2GraphControlService.unpin(
+                singleLine(body.serializationId()), body.reason(), username));
+    }
+
     // ------------------------------------------------------------------ deprecated codespace endpoints
 
     /** @deprecated use {@code POST /services/timetable-management/datasets/{codespace}} */
@@ -306,18 +390,29 @@ public class AdminRestController {
     /** @deprecated use {@code GET /services/timetable-management/datasets/{codespace}} */
     @Deprecated(since = "the timetable-management API")
     @GetMapping("/services/timetable_admin/download_netex_blocks/{codespace}")
-    public ResponseEntity<Resource> downloadNetexBlocks(@PathVariable("codespace") String rawCodespace) {
+    public ResponseEntity<Resource> downloadNetexBlocks(
+            @PathVariable("codespace") String rawCodespace,
+            @RequestParam(value = "dsjcompatibility", required = false) String rawDsjcompatibility) {
         newCorrelationId();
         String codespace = singleLine(rawCodespace);
+        String dsjcompatibility = singleLine(rawDsjcompatibility);
         LOGGER.info("Received Blocks download request for provider {} through the HTTP endpoint", codespace);
         Long providerId = providerIdOf(codespace);
         authorizationService.verifyBlockViewerPrivileges(providerId);
 
-        String fileHandle = Constants.BLOBSTORE_PATH_NETEX_BLOCKS_EXPORT
-                + "rb_" + codespace.toLowerCase()
-                + "-" + Constants.CURRENT_AGGREGATED_NETEX_FILENAME;
+        // An unknown variant is an IllegalArgumentException, which the exception handler answers with a 400.
+        NetexDsjExportConfig.Variant variant = netexDsjExportConfig.resolveApiVariant(dsjcompatibility);
+        String referential = "rb_" + codespace.toLowerCase();
+        String fileHandle = netexDsjExportConfig.blocksExportPath(variant, referential);
         LOGGER.info("Downloading NeTEx dataset with blocks: {}", fileHandle);
-        return blobResponse(fileHandle);
+        ResponseEntity<Resource> response = blobResponse(fileHandle);
+        if (response.getStatusCode().is2xxSuccessful() || variant != NetexDsjExportConfig.Variant.LEGACY) {
+            return response;
+        }
+        // The legacy copy is produced after the blocks export: fall back to the export produced by the pipeline.
+        String fallback = netexDsjExportConfig.blocksExportPath(referential);
+        LOGGER.warn("No legacy copy of the NeTEx dataset with blocks, falling back to {}", fallback);
+        return blobResponse(fallback);
     }
 
     // ------------------------------------------------------------------------------------ per provider
@@ -401,6 +496,17 @@ public class AdminRestController {
         return accepted();
     }
 
+    @PostMapping("/services/timetable_admin/{providerId}/export/netex/dsj")
+    public ResponseEntity<String> exportNetexDsj(@PathVariable Long providerId) {
+        MardukMessage message = adminRequest(providerId)
+                .setHeader(CHOUETTE_REFERENTIAL, providerRepository.getReferential(providerId))
+                .setBody("");
+        LOGGER.info("Distribute NeTEx export to the DatedServiceJourney export folders");
+        // fire and forget: the downgrade of a large dataset takes longer than the HTTP request timeout
+        netexDsjBackfill.startDistributingProvider(message);
+        return accepted();
+    }
+
     @PostMapping("/services/timetable_admin/{providerId}/validate")
     public ResponseEntity<String> validate(@PathVariable Long providerId) {
         MardukMessage message = editorRequest(providerId);
@@ -437,7 +543,7 @@ public class AdminRestController {
     @PostMapping("/services/map_admin/download")
     public ResponseEntity<String> fetchOsmMap() {
         adminRequest();
-        LOGGER.info("OSM update map data");
+        LOGGER.info("Checking for OSM map update");
         return ResponseEntity.ok().contentType(MediaType.TEXT_PLAIN).body(osmMapFetcher.fetchIfChanged());
     }
 
@@ -558,6 +664,41 @@ public class AdminRestController {
             throw new NotFoundException("Unknown chouette referential");
         }
         return providerId;
+    }
+
+    /**
+     * A lock timeout means another control operation or a graph publication holds the control row, which the
+     * caller should hear as a 409 rather than a 500. Not retried: the caller gets the outcome immediately.
+     */
+    private static <T> T graphControlOperation(Supplier<T> operation) {
+        try {
+            return operation.get();
+        } catch (GraphControlException e) {
+            throw e;
+        } catch (QueryTimeoutException | PessimisticLockingFailureException e) {
+            throw new GraphControlException(409, GRAPH_CONTROL_CONFLICT_MESSAGE + ", try again later", e);
+        } catch (RuntimeException e) {
+            throw new GraphControlException(500, "The graph control operation failed: " + e.getMessage(), e);
+        }
+    }
+
+    private static <T> T requiredBody(T body) {
+        if (body == null) {
+            throw GraphControlException.badRequest("Missing request body");
+        }
+        return body;
+    }
+
+    private static int intParam(String name, String rawValue, int defaultValue) {
+        String value = singleLine(rawValue);
+        if (value == null || value.isBlank()) {
+            return defaultValue;
+        }
+        try {
+            return Integer.parseInt(value.trim());
+        } catch (NumberFormatException _) {
+            throw GraphControlException.badRequest("Invalid " + name + ": " + value);
+        }
     }
 
     private void requireHttpImportEnabled() {

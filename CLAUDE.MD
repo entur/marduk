@@ -85,7 +85,8 @@ matters per job:
 - **Both OTP2 graph builds catch their own build failure**, report the job `FAILED` and return normally. The
   rows are therefore deleted and nothing is retried - deliberately, because the Camel routes did the same
   with `doCatch(Exception)` followed by `stop()`. A failure in the *later* steps - the merged NeTEx export,
-  publishing the finished graph - does propagate and is retried.
+  copying the finished graph - does propagate and is retried. Promoting the graph is the exception: it is
+  retried in place, and a graph that still cannot be promoted stays published, not current, and FAILED.
 
 ## Common Development Tasks
 

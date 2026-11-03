@@ -1,7 +1,8 @@
 package no.rutebanken.marduk.otp;
 
+import no.rutebanken.marduk.graph.Otp2GraphPaths;
+
 import static no.rutebanken.marduk.Constants.OTP2_GRAPH_OBJ_PREFIX;
-import static no.rutebanken.marduk.Constants.OTP2_NETEX_GRAPH_DIR;
 import static no.rutebanken.marduk.Constants.OTP2_STREET_GRAPH_DIR;
 
 /**
@@ -26,7 +27,8 @@ public final class Otp2GraphPublishing {
      * The transit graph lands in a directory named after its compatibility version and is prefixed with the
      * build timestamp, so every build is kept.
      *
-     * @param reportVersion the folder the build report is copied to, and what the current-report page points at
+     * @param reportVersion the folder the build report is copied to, and what the report index points at once
+     *                      the graph is promoted
      */
     public record NetexGraph(String compatibilityVersion, String builtPath, String publishedPath,
                              String reportVersion) {
@@ -43,8 +45,8 @@ public final class Otp2GraphPublishing {
         return new NetexGraph(
                 compatibilityVersion,
                 workDir + "/" + graphFileName,
-                OTP2_NETEX_GRAPH_DIR + "/" + compatibilityVersion + "/" + timestamp + '-' + graphFileName,
-                OTP2_NETEX_GRAPH_DIR + "/" + timestamp + "-report");
+                Otp2GraphPaths.versionedGraphPath(compatibilityVersion, timestamp, graphFileName),
+                Otp2GraphPaths.reportVersion(timestamp));
     }
 
     /**

@@ -18,7 +18,7 @@ package no.rutebanken.marduk.rest;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import no.rutebanken.marduk.Constants;
-import no.rutebanken.marduk.MardukRouteBuilderIntegrationTestBase;
+import no.rutebanken.marduk.MardukSpringBootBaseTest;
 import no.rutebanken.marduk.TestApp;
 import no.rutebanken.marduk.domain.OtpGraphControlStatus;
 import no.rutebanken.marduk.graph.GraphControlRepository;
@@ -66,8 +66,8 @@ import static org.mockito.Mockito.when;
  * Admin API of the emergency controls of the OTP2 graph publication.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.DEFINED_PORT, classes = TestApp.class)
-@Import(AdminRestMardukRouteBuilderIntegrationTest.AdminRestMardukRouteBuilderTestContextConfiguration.class)
-class OtpGraphControlRestIntegrationTest extends MardukRouteBuilderIntegrationTestBase {
+@Import(AdminRestControllerIntegrationTest.AdminRestControllerTestContextConfiguration.class)
+class OtpGraphControlRestIntegrationTest extends MardukSpringBootBaseTest {
 
     private static final String PRODUCTION_ID = "EN-0239";
     private static final String NEXT_ID = "EN-0240";
@@ -127,8 +127,6 @@ class OtpGraphControlRestIntegrationTest extends MardukRouteBuilderIntegrationTe
 
     @Test
     void rolloutAndPinAPreviousGraph() throws Exception {
-        context.start();
-
         HttpResponse<String> response = post("routing_graph/rollout", "{\"graph\":\"" + OLD_GRAPH + "\",\"pin\":true,\"reason\":\"bad data\"}");
         assertEquals(200, response.statusCode(), response.body());
         JsonNode result = json(response);
@@ -186,7 +184,6 @@ class OtpGraphControlRestIntegrationTest extends MardukRouteBuilderIntegrationTe
 
     @Test
     void pinTheCurrentGraph() throws Exception {
-        context.start();
         String rootPointerContent = read(ROOT_POINTER);
 
         HttpResponse<String> response = post("routing_graph/pin", "{\"serializationId\":\"" + PRODUCTION_ID + "\",\"reason\":\"freeze during the incident\"}");
@@ -210,7 +207,6 @@ class OtpGraphControlRestIntegrationTest extends MardukRouteBuilderIntegrationTe
 
     @Test
     void rolloutOfTheCurrentGraphRedeploysOtp() throws Exception {
-        context.start();
         // the stable copy was restored by hand, OTP must be restarted
         String rootPointerContent = read(ROOT_POINTER);
 
@@ -228,7 +224,6 @@ class OtpGraphControlRestIntegrationTest extends MardukRouteBuilderIntegrationTe
 
     @Test
     void rolloutOfAGraphWithoutBuildReportLeavesTheReportIndexUnchanged() throws Exception {
-        context.start();
         otpReportInMemoryBlobStoreRepository.deleteAllFilesInFolder(reportVersion(OLD_GRAPH));
 
         HttpResponse<String> response = post("routing_graph/rollout", "{\"graph\":\"" + OLD_GRAPH + "\",\"pin\":false,\"reason\":\"bad data\"}");
@@ -240,7 +235,6 @@ class OtpGraphControlRestIntegrationTest extends MardukRouteBuilderIntegrationTe
 
     @Test
     void rolloutOfAnotherSerializationVersionDoesNotTouchProduction() throws Exception {
-        context.start();
         String rootPointerContent = read(ROOT_POINTER);
 
         HttpResponse<String> response = post("routing_graph/rollout", "{\"graph\":\"" + NEXT_VERSION_GRAPH + "\",\"pin\":false,\"reason\":\"prepare the next OTP version\"}");
@@ -269,7 +263,6 @@ class OtpGraphControlRestIntegrationTest extends MardukRouteBuilderIntegrationTe
 
     @Test
     void invalidRolloutRequests() throws Exception {
-        context.start();
         String rootPointerContent = read(ROOT_POINTER);
 
         assertEquals(400, post("routing_graph/rollout", "{\"graph\":\"current-otp2\",\"pin\":true,\"reason\":\"bad data\"}").statusCode());
@@ -286,7 +279,6 @@ class OtpGraphControlRestIntegrationTest extends MardukRouteBuilderIntegrationTe
 
     @Test
     void reasonLengthIsCheckedAfterTrimming() throws Exception {
-        context.start();
         String fullReason = "r".repeat(1000);
 
         assertEquals(400, post("routing_graph/pin", "{\"serializationId\":\"" + PRODUCTION_ID + "\",\"reason\":\"" + fullReason + "r\"}").statusCode());
@@ -310,7 +302,6 @@ class OtpGraphControlRestIntegrationTest extends MardukRouteBuilderIntegrationTe
 
     @Test
     void listGraphVersions() throws Exception {
-        context.start();
         assertEquals(200, post("routing_graph/rollout", "{\"graph\":\"" + OLD_GRAPH + "\",\"pin\":true,\"reason\":\"bad data\"}").statusCode());
 
         HttpResponse<String> response = get("routing_graph/versions");
@@ -418,7 +409,6 @@ class OtpGraphControlRestIntegrationTest extends MardukRouteBuilderIntegrationTe
      */
     @Test
     void unreadableStateFilesAreReportedWithoutFailingTheControls() throws Exception {
-        context.start();
         String brokenPointer = stateStore.versionedPointerPath(NEXT_ID);
         String brokenPin = Otp2GraphPaths.pinPath(NEXT_ID);
         String emptyPointer = stateStore.versionedPointerPath("EN-0241");
@@ -449,7 +439,6 @@ class OtpGraphControlRestIntegrationTest extends MardukRouteBuilderIntegrationTe
 
     @Test
     void rolloutAndPinRepairsAnUnreadablePointer() throws Exception {
-        context.start();
         String brokenPointer = stateStore.versionedPointerPath(PRODUCTION_ID);
         upload(brokenPointer, "{");
         assertEquals(Set.of(brokenPointer), textValues(json(get("routing_graph/control")).get("unreadableFiles")));
@@ -470,7 +459,6 @@ class OtpGraphControlRestIntegrationTest extends MardukRouteBuilderIntegrationTe
 
     @Test
     void rolloutRepairsAnEmptyPointerAndRemovesThePin() throws Exception {
-        context.start();
         String rootPointerContent = read(ROOT_POINTER);
         String emptyPointer = stateStore.versionedPointerPath(NEXT_ID);
         upload(emptyPointer, "");
@@ -495,7 +483,6 @@ class OtpGraphControlRestIntegrationTest extends MardukRouteBuilderIntegrationTe
      */
     @Test
     void unreadableRootPointerLeavesProductionUnknown() throws Exception {
-        context.start();
         upload(ROOT_POINTER, "{");
         String oldBrokenPointer = stateStore.versionedPointerPath("EN-0200");
         upload(oldBrokenPointer, "{");
@@ -519,7 +506,6 @@ class OtpGraphControlRestIntegrationTest extends MardukRouteBuilderIntegrationTe
         assertEquals(Otp2GraphControlService.Promotion.PROMOTED,
                 otp2GraphControlService.promoteBuiltGraph(NEXT_VERSION_GRAPH, NEXT_ID, true, reportVersion(NEXT_VERSION_GRAPH)));
         when(productionVersionClient.serializationId()).thenReturn(Optional.of(NEXT_ID));
-        context.start();
         String rootPointerContent = read(ROOT_POINTER);
 
         JsonNode production = json(get("routing_graph/control")).get("production");
@@ -557,8 +543,6 @@ class OtpGraphControlRestIntegrationTest extends MardukRouteBuilderIntegrationTe
                 otp2GraphControlService.promoteBuiltGraph(nextVersionProductionGraph, NEXT_ID, false, reportVersion(nextVersionProductionGraph)));
         assertEquals(nextVersionProductionGraph, rootPointer().graph());
         when(productionVersionClient.serializationId()).thenReturn(Optional.of(PRODUCTION_ID));
-        context.start();
-
         JsonNode production = json(get("routing_graph/control")).get("production");
         assertEquals(PRODUCTION_ID, production.get("serializationId").asText());
         assertEquals(LATEST_GRAPH, production.get("currentGraph").asText());
@@ -574,8 +558,6 @@ class OtpGraphControlRestIntegrationTest extends MardukRouteBuilderIntegrationTe
     void rolloutOfTheSerializationVersionReportedByOtpRepairsAnUnreadableRootPointer() throws Exception {
         upload(ROOT_POINTER, "{");
         when(productionVersionClient.serializationId()).thenReturn(Optional.of(PRODUCTION_ID));
-        context.start();
-
         JsonNode status = json(get("routing_graph/control"));
         assertEquals(PRODUCTION_ID, status.get("production").get("serializationId").asText());
         assertEquals("OTP", status.get("production").get("source").asText());
@@ -592,8 +574,6 @@ class OtpGraphControlRestIntegrationTest extends MardukRouteBuilderIntegrationTe
     void rolloutRepairsAnUnreadableRootPointerWhenOtpCannotBeAsked() throws Exception {
         upload(ROOT_POINTER, "{");
         when(productionVersionClient.serializationId()).thenReturn(Optional.empty());
-        context.start();
-
         // production is unknown
         JsonNode status = json(get("routing_graph/control"));
         JsonNode productionBefore = status.get("production");
@@ -705,7 +685,6 @@ class OtpGraphControlRestIntegrationTest extends MardukRouteBuilderIntegrationTe
 
     @Test
     void unreadablePinHoldsBackTheBuildsUntilUnpinned() throws Exception {
-        context.start();
         String brokenPin = Otp2GraphPaths.pinPath(PRODUCTION_ID);
         upload(brokenPin, "{\"graph\":");
         String newGraph = graph(PRODUCTION_ID, "20261015080000000");
@@ -751,8 +730,6 @@ class OtpGraphControlRestIntegrationTest extends MardukRouteBuilderIntegrationTe
         // the pointer files only contain the path of the graph
         upload(ROOT_POINTER, LATEST_GRAPH + "\n");
         upload(stateStore.versionedPointerPath(PRODUCTION_ID), LATEST_GRAPH + "\n");
-        context.start();
-
         JsonNode status = json(get("routing_graph/control"));
         assertEquals(PRODUCTION_ID, status.get("production").get("serializationId").asText());
         assertEquals(LATEST_GRAPH, status.get("production").get("currentGraph").asText());

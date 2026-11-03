@@ -3,27 +3,23 @@ package no.rutebanken.marduk.otp;
 import no.rutebanken.marduk.batch.BatchRunner;
 import no.rutebanken.marduk.batch.BatchedRequests;
 import no.rutebanken.marduk.domain.BlobStoreFiles;
+import no.rutebanken.marduk.graph.Otp2GraphControlService;
+import no.rutebanken.marduk.graph.Otp2GraphControlService.Promotion;
 import no.rutebanken.marduk.pipeline.MardukMdc;
 import no.rutebanken.marduk.pipeline.MardukMessage;
+import no.rutebanken.marduk.pipeline.RetryPolicy;
 import no.rutebanken.marduk.routes.otp.otp2.Otp2NetexGraphBuilder;
 import no.rutebanken.marduk.routes.status.JobEvent;
 import no.rutebanken.marduk.routes.status.JobEventPublisher;
 import no.rutebanken.marduk.services.MardukInternalBlobStoreService;
-import no.rutebanken.marduk.services.OtpGraphsBlobStoreService;
-import no.rutebanken.marduk.services.OtpReportBlobStoreService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
-import java.io.ByteArrayInputStream;
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
 import static no.rutebanken.marduk.Constants.CHOUETTE_REFERENTIAL;
 import static no.rutebanken.marduk.Constants.OTP2_GRAPH_OBJ_PREFIX;
-import static no.rutebanken.marduk.Constants.OTP2_GRAPH_REPORT_INDEX_FILE;
-import static no.rutebanken.marduk.Constants.OTP2_NETEX_GRAPH_DIR;
 
 /**
  * Builds the full OTP2 graph: the street graph loaded back in, plus every provider's transit data.
@@ -32,9 +28,10 @@ import static no.rutebanken.marduk.Constants.OTP2_NETEX_GRAPH_DIR;
  * {@link Otp2NetexGraphBuildConsumer} and {@link Otp2NetexGraphCandidateBuildConsumer}, which record a
  * request and return; this serves whatever has accumulated.
  *
- * <p>A candidate build skips the merged NeTEx export, does not move the {@code current-otp2} pointer and does
- * not publish a build report - it exists to find out whether a new graph builder can build at all. That is
- * what the {@code RutebankenOtpBuildCandidate} exchange property decided.
+ * <p>A candidate build skips the merged NeTEx export and does not publish a build report - it exists to find
+ * out whether a new graph builder can build at all. That is what the {@code RutebankenOtpBuildCandidate}
+ * exchange property decided. Whether a finished graph becomes current, candidate or not, is up to
+ * {@link Otp2GraphControlService#promoteBuiltGraph}.
  */
 @Component
 public class Otp2NetexGraphBuild {
@@ -56,13 +53,13 @@ public class Otp2NetexGraphBuild {
     private final Otp2NetexGraphBuilder graphBuilder;
     private final Otp2MergedNetexExport mergedNetexExport;
     private final MardukInternalBlobStoreService internalBlobStore;
-    private final OtpGraphsBlobStoreService otpGraphsBlobStore;
-    private final OtpReportBlobStoreService otpReportBlobStore;
+    private final Otp2GraphControlService graphControl;
     private final Otp2GraphWorkDirectory workDirectory;
     private final JobEventPublisher jobEvents;
+    private final RetryPolicy retryPolicy;
+    private final RetryPolicy promotionRetryPolicy;
     private final String otpGraphsBucketName;
     private final String otpReportContainerName;
-    private final String otpGraphCurrentFile;
     private final boolean scheduleEnabled;
 
     public Otp2NetexGraphBuild(
@@ -70,25 +67,29 @@ public class Otp2NetexGraphBuild {
             Otp2NetexGraphBuilder graphBuilder,
             Otp2MergedNetexExport mergedNetexExport,
             MardukInternalBlobStoreService internalBlobStore,
-            OtpGraphsBlobStoreService otpGraphsBlobStore,
-            OtpReportBlobStoreService otpReportBlobStore,
+            Otp2GraphControlService graphControl,
             Otp2GraphWorkDirectory workDirectory,
             JobEventPublisher jobEvents,
+            RetryPolicy retryPolicy,
             @Value("${blobstore.gcs.graphs.container.name:otp-graphs}") String otpGraphsBucketName,
             @Value("${blobstore.gcs.otpreport.container.name}") String otpReportContainerName,
-            @Value("${otp2.graph.current.file:current-otp2}") String otpGraphCurrentFile,
+            @Value("${otp2.graph.promotion.max.redeliveries:2}") int promotionMaxRedeliveries,
+            @Value("${otp2.graph.promotion.redelivery.delay:10000}") long promotionRedeliveryDelay,
             @Value("${otp2.graph.build.autoStartup:true}") boolean scheduleEnabled) {
         this.batchRunner = batchRunner;
         this.graphBuilder = graphBuilder;
         this.mergedNetexExport = mergedNetexExport;
         this.internalBlobStore = internalBlobStore;
-        this.otpGraphsBlobStore = otpGraphsBlobStore;
-        this.otpReportBlobStore = otpReportBlobStore;
+        this.graphControl = graphControl;
         this.workDirectory = workDirectory;
         this.jobEvents = jobEvents;
+        this.retryPolicy = retryPolicy;
+        // The route's own onException: useExponentialBackOff() with Camel's default multiplier of 2, and the
+        // RedeliveryPolicy default cap
+        this.promotionRetryPolicy =
+                new RetryPolicy(promotionMaxRedeliveries, promotionRedeliveryDelay, 2, 60000);
         this.otpGraphsBucketName = otpGraphsBucketName;
         this.otpReportContainerName = otpReportContainerName;
-        this.otpGraphCurrentFile = otpGraphCurrentFile;
         this.scheduleEnabled = scheduleEnabled;
     }
 
@@ -181,51 +182,50 @@ public class Otp2NetexGraphBuild {
         internalBlobStore.copyBlobToAnotherBucket(paths.builtPath(), otpGraphsBucketName, paths.publishedPath());
         LOGGER.info("Done copying new OTP2 graph: {}", paths.builtPath());
 
-        String versionedCurrentFile =
-                OTP2_NETEX_GRAPH_DIR + "/" + paths.compatibilityVersion() + "/" + otpGraphCurrentFile;
-        writeGraphPointer(versionedCurrentFile, paths.publishedPath());
-        LOGGER.info("Done uploading reference to versioned current OTP2graph: {}", versionedCurrentFile);
-
+        // Copied before the promotion, so the report of a production build is there even if the graph is not
+        // promoted
         if (!candidate) {
-            LOGGER.info("Uploading reference to current OTP2 graph: {}", otpGraphCurrentFile);
-            writeGraphPointer(otpGraphCurrentFile, paths.publishedPath());
-            LOGGER.info("Done uploading reference to current OTP2 graph: {}", otpGraphCurrentFile);
-
             copyBuildReport(workDir, paths.reportVersion());
-            writeCurrentReportPage(paths.reportVersion());
-            LOGGER.info("Done uploading OTP2 graph build reports.");
         }
 
-        reportGraphJob(request, timestamp, JobEvent.State.OK);
+        Promotion promotion = promote(paths, candidate);
+        LOGGER.info("OTP2 graph {} promotion: {}", paths.publishedPath(), promotion);
+
+        // A graph that is deliberately not promoted (pinned, older than the current graph, a candidate behind a
+        // production build) is a successful build; one whose promotion failed is published but used by nothing
+        reportGraphJob(request, timestamp, promotion == Promotion.FAILED ? JobEvent.State.FAILED : JobEvent.State.OK);
         workDirectory.delete(workDir);
     }
 
-    /** A pointer file whose whole content is the path of the graph it points at. */
-    private void writeGraphPointer(String name, String graphPath) {
-        otpGraphsBlobStore.uploadBlob(
-                name, new ByteArrayInputStream(graphPath.getBytes(StandardCharsets.UTF_8)));
+    /**
+     * Retried on its own, because it is cheap next to the build. A persistent failure leaves the graph
+     * published but not current, available for rollout, instead of failing the publication, which would
+     * rebuild the graph from scratch.
+     */
+    private Promotion promote(Otp2GraphPublishing.NetexGraph paths, boolean candidate) {
+        try {
+            return promotionRetryPolicy.call("Promotion of the OTP2 graph " + paths.publishedPath(),
+                    () -> graphControl.promoteBuiltGraph(
+                            paths.publishedPath(), paths.compatibilityVersion(), candidate, paths.reportVersion()));
+        } catch (RuntimeException e) {
+            LOGGER.error("The promotion of the OTP2 graph {} failed, the graph is published but not current: {}",
+                    paths.publishedPath(), e.getMessage(), e);
+            graphControl.recordPromotionFailure(paths.publishedPath(), paths.compatibilityVersion(), e);
+            return Promotion.FAILED;
+        }
     }
 
+    /** The report is not critical: a copy that still fails after the retries leaves the build without one. */
     private void copyBuildReport(String workDir, String reportVersion) {
         LOGGER.info("Copying OTP2 graph build reports to gs://{}/{}", otpReportContainerName, reportVersion);
-        internalBlobStore.copyAllBlobs(workDir + "/report", otpReportContainerName, reportVersion);
-        LOGGER.info("Done copying OTP2 graph build reports.");
-    }
-
-    private void writeCurrentReportPage(String reportVersion) {
-        LOGGER.info("Uploading OTP graph build reports current version.");
-        otpReportBlobStore.uploadHtmlBlob(OTP2_GRAPH_REPORT_INDEX_FILE, redirectPage(reportVersion));
-    }
-
-    private InputStream redirectPage(String version) {
-        String url = "http://" + otpReportContainerName + "/" + version + "/index.html";
-        String html = """
-                <html>
-                <head>
-                    <meta http-equiv="refresh" content="0; url=%s" />
-                </head>
-                </html>""".formatted(url);
-        return new ByteArrayInputStream(html.getBytes(StandardCharsets.UTF_8));
+        try {
+            retryPolicy.run("Copy of the OTP2 graph build reports",
+                    () -> internalBlobStore.copyAllBlobs(workDir + "/report", otpReportContainerName, reportVersion));
+            LOGGER.info("Done copying OTP2 graph build reports.");
+        } catch (RuntimeException e) {
+            LOGGER.warn("Failed to copy the OTP2 graph build reports to gs://{}/{}, the graph is published without a report: {}",
+                    otpReportContainerName, reportVersion, e.getMessage(), e);
+        }
     }
 
     /** The graph job's correlation id is the build timestamp, not the request's. */

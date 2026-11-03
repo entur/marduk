@@ -3,7 +3,13 @@ package no.rutebanken.marduk.otp;
 import no.rutebanken.marduk.batch.BatchRunner;
 import no.rutebanken.marduk.batch.BatchedRequests;
 import no.rutebanken.marduk.domain.BlobStoreFiles;
+import no.rutebanken.marduk.graph.GraphControlRepository;
+import no.rutebanken.marduk.graph.Otp2GraphControlService;
+import no.rutebanken.marduk.graph.Otp2GraphStateStore;
+import no.rutebanken.marduk.graph.Otp2GraphStateStore.GraphPointer;
+import no.rutebanken.marduk.graph.Otp2ProductionVersionClient;
 import no.rutebanken.marduk.pipeline.MardukMessage;
+import no.rutebanken.marduk.pipeline.RetryPolicy;
 import no.rutebanken.marduk.pubsub.InFlightWork;
 import no.rutebanken.marduk.pubsub.MardukQueues;
 import no.rutebanken.marduk.pubsub.RecordingPubSubPublisher;
@@ -16,6 +22,7 @@ import no.rutebanken.marduk.services.OtpGraphsBlobStoreService;
 import no.rutebanken.marduk.services.OtpReportBlobStoreService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.transaction.PlatformTransactionManager;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -26,19 +33,25 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static no.rutebanken.marduk.Constants.CHOUETTE_REFERENTIAL;
 import static no.rutebanken.marduk.Constants.CORRELATION_ID;
 import static no.rutebanken.marduk.Constants.OTP2_GRAPH_REPORT_INDEX_FILE;
 import static no.rutebanken.marduk.Constants.PROVIDER_ID;
+import static no.rutebanken.marduk.Constants.OTP2_CURRENT_GRAPH_OBJ;
+import static no.rutebanken.marduk.Constants.OTP2_NETEX_GRAPH_DIR;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -47,8 +60,10 @@ class Otp2NetexGraphBuildTest {
     private static final String INTERNAL_CONTAINER = "marduk-internal";
     private static final String GRAPHS_CONTAINER = "otp-graphs";
     private static final String REPORT_CONTAINER = "otpreport";
-    private static final String GRAPH_FILE_NAME = "Graph-otp2-EN-0051.obj";
+    private static final String SERIALIZATION_ID = "EN-0051";
+    private static final String GRAPH_FILE_NAME = "Graph-otp2-" + SERIALIZATION_ID + ".obj";
     private static final String CURRENT_FILE = "current-otp2";
+    private static final int PROMOTION_MAX_REDELIVERIES = 2;
 
     private final Map<String, Map<String, byte[]>> buckets = new ConcurrentHashMap<>();
 
@@ -58,6 +73,8 @@ class Otp2NetexGraphBuildTest {
     private MardukInternalBlobStoreService internalBlobStore;
     private OtpGraphsBlobStoreService otpGraphsBlobStore;
     private OtpReportBlobStoreService otpReportBlobStore;
+    private Otp2GraphStateStore stateStore;
+    private Otp2GraphControlService graphControl;
     private RecordingPubSubPublisher publisher;
     private BatchedRequests requests;
     private StubMergedNetexExport mergedNetexExport;
@@ -66,15 +83,35 @@ class Otp2NetexGraphBuildTest {
     private final List<Boolean> builtAsCandidate = new ArrayList<>();
     private boolean builderWritesAGraph = true;
     private RuntimeException builderFailure;
+    private RuntimeException reportCopyFailure;
 
     @BeforeEach
     void setUp() {
         internalRepository = new InMemoryMardukBlobStoreRepository(buckets);
         graphsRepository = new InMemoryMardukBlobStoreRepository(buckets);
         reportRepository = new InMemoryMardukBlobStoreRepository(buckets);
-        internalBlobStore = new MardukInternalBlobStoreService(INTERNAL_CONTAINER, internalRepository);
+        internalBlobStore = new MardukInternalBlobStoreService(INTERNAL_CONTAINER, internalRepository) {
+            @Override
+            public void copyAllBlobs(String sourceFolder, String targetContainerName, String targetFolder) {
+                if (reportCopyFailure != null) {
+                    throw reportCopyFailure;
+                }
+                super.copyAllBlobs(sourceFolder, targetContainerName, targetFolder);
+            }
+        };
         otpGraphsBlobStore = new OtpGraphsBlobStoreService(GRAPHS_CONTAINER, graphsRepository);
         otpReportBlobStore = new OtpReportBlobStoreService(REPORT_CONTAINER, reportRepository);
+        stateStore = new Otp2GraphStateStore(otpGraphsBlobStore, CURRENT_FILE);
+        // The real promotion, so the pointer files and the stable copy are asserted on rather than assumed. Only
+        // the database behind the lock and the audit trail is left out: OtpGraphControlRestIntegrationTest has it
+        graphControl = new Otp2GraphControlService(
+                mock(GraphControlRepository.class),
+                mock(PlatformTransactionManager.class),
+                stateStore,
+                otpGraphsBlobStore,
+                otpReportBlobStore,
+                new Otp2ProductionVersionClient(""),
+                REPORT_CONTAINER);
         publisher = new RecordingPubSubPublisher();
         requests = mock(BatchedRequests.class);
         mergedNetexExport = new StubMergedNetexExport();
@@ -85,18 +122,24 @@ class Otp2NetexGraphBuildTest {
     }
 
     private Otp2NetexGraphBuild build(BatchRunner batchRunner, boolean scheduleEnabled) {
+        return build(batchRunner, graphControl, scheduleEnabled);
+    }
+
+    private Otp2NetexGraphBuild build(
+            BatchRunner batchRunner, Otp2GraphControlService graphControl, boolean scheduleEnabled) {
         return new Otp2NetexGraphBuild(
                 batchRunner,
                 graphBuilder(),
                 mergedNetexExport,
                 internalBlobStore,
-                otpGraphsBlobStore,
-                otpReportBlobStore,
+                graphControl,
                 new Otp2GraphWorkDirectory(internalBlobStore, "graphs", true),
                 new JobEventPublisher(publisher),
+                new RetryPolicy(2, 1, 1, 0),
                 GRAPHS_CONTAINER,
                 REPORT_CONTAINER,
-                CURRENT_FILE,
+                PROMOTION_MAX_REDELIVERIES,
+                1,
                 scheduleEnabled);
     }
 
@@ -124,7 +167,7 @@ class Otp2NetexGraphBuildTest {
         private int exports;
 
         StubMergedNetexExport() {
-            super(null, null, null, "", "", "", "");
+            super(null, null, null, null, null, "", "", "", "", false);
         }
 
         @Override
@@ -168,12 +211,29 @@ class Otp2NetexGraphBuildTest {
                 .toList();
     }
 
-    private String publishedGraphPath() {
+    private List<String> publishedGraphPaths() {
         return graphsRepository.listBlobs("netex-otp2/EN-0051/").getFiles().stream()
                 .map(BlobStoreFiles.File::getName)
-                .filter(name -> name.endsWith(GRAPH_FILE_NAME))
+                .filter(name -> name.matches(".*/\\d{17}-" + GRAPH_FILE_NAME))
+                .toList();
+    }
+
+    private String publishedGraphPath() {
+        return publishedGraphPaths().stream()
                 .findFirst()
                 .orElseThrow(() -> new AssertionError("no published graph in " + buckets.get(GRAPHS_CONTAINER)));
+    }
+
+    private String versionedPointer() {
+        return stateStore.readPointer(SERIALIZATION_ID).map(GraphPointer::graph).orElse(null);
+    }
+
+    private String rootPointer() {
+        return stateStore.readRootPointer().map(GraphPointer::graph).orElse(null);
+    }
+
+    private JobEvent.State graphBuildState() {
+        return graphEvents().getLast().getState();
     }
 
     private static String contentsOf(InMemoryMardukBlobStoreRepository repository, String name) throws IOException {
@@ -189,10 +249,19 @@ class Otp2NetexGraphBuildTest {
         String published = publishedGraphPath();
         assertTrue(published.matches("netex-otp2/EN-0051/\\d{17}-" + GRAPH_FILE_NAME),
                 "the graph is published under its version and build timestamp, but was " + published);
-        assertEquals(published, contentsOf(graphsRepository, "netex-otp2/EN-0051/" + CURRENT_FILE),
-                "the versioned pointer file holds the path of the graph it points at");
-        assertEquals(published, contentsOf(graphsRepository, CURRENT_FILE),
-                "the current pointer file holds the path of the graph it points at");
+        assertEquals(published, versionedPointer(), "the versioned pointer names the graph");
+        assertEquals(published, rootPointer(), "the root pointer names the graph");
+    }
+
+    @Test
+    void aGraphBuildAlsoCopiesTheGraphToAStableNameBesideTheTimestampedOne() throws IOException {
+        build(true, true).build(batch(request("corr-id", "rb_rut")), false);
+
+        assertTrue(graphsRepository.exist("netex-otp2/EN-0051/" + OTP2_CURRENT_GRAPH_OBJ),
+                "OTP instances load the stable copy directly");
+        assertEquals(contentsOf(graphsRepository, publishedGraphPath()),
+                contentsOf(graphsRepository, "netex-otp2/EN-0051/" + OTP2_CURRENT_GRAPH_OBJ));
+        assertEquals(publishedGraphPath(), rootPointer(), "the pointer names the timestamped graph, not the stable copy");
     }
 
     @Test
@@ -214,7 +283,7 @@ class Otp2NetexGraphBuildTest {
     void aCandidateBuildLeavesCurrentAndTheReportsAlone() throws IOException {
         build(true, true).build(batch(request("corr-id", "rb_rut")), true);
 
-        assertEquals(publishedGraphPath(), contentsOf(graphsRepository, "netex-otp2/EN-0051/" + CURRENT_FILE),
+        assertEquals(publishedGraphPath(), versionedPointer(),
                 "the versioned pointer is written for a candidate too, so the candidate can be loaded");
         assertFalse(graphsRepository.exist(CURRENT_FILE), "a candidate build moved the current pointer");
         assertTrue(reportRepository.listBlobs("").getFiles().isEmpty(),
@@ -426,5 +495,61 @@ class Otp2NetexGraphBuildTest {
         build(true, true).buildCandidateOnSchedule();
 
         assertEquals(List.of(true), builtAsCandidate);
+    }
+
+    @Test
+    void aBuildOfAPinnedSerializationVersionIsPublishedButNotPromoted() throws IOException {
+        String pinnedGraph = OTP2_NETEX_GRAPH_DIR + "/" + SERIALIZATION_ID + "/20260101000000000-" + GRAPH_FILE_NAME;
+        graphsRepository.uploadBlob(pinnedGraph, new ByteArrayInputStream("pinned".getBytes(StandardCharsets.UTF_8)));
+        assertEquals(Otp2GraphControlService.Promotion.PROMOTED, graphControl.promoteBuiltGraph(
+                pinnedGraph, SERIALIZATION_ID, false, "netex-otp2/20260101000000000-report"));
+        graphControl.pin(SERIALIZATION_ID, "bad data in the latest build", "test-user");
+
+        build(true, true).build(batch(request("corr-id", "rb_rut")), false);
+
+        assertEquals(JobEvent.State.OK, graphBuildState(), "a graph deliberately not promoted is a successful build");
+        assertEquals(2, publishedGraphPaths().size(), "the new graph is still published, for a later rollout");
+        assertEquals("pinned", contentsOf(graphsRepository, "netex-otp2/EN-0051/" + OTP2_CURRENT_GRAPH_OBJ));
+        assertEquals(pinnedGraph, versionedPointer());
+        assertEquals(pinnedGraph, rootPointer());
+        assertEquals(1, reportRepository.listBlobs("netex-otp2/").getFiles().size(),
+                "the report of a production build is copied even when the graph is not promoted");
+    }
+
+    @Test
+    void aFailedPromotionIsRetriedOnItsOwnAndThenReportedAsAFailedBuild() {
+        AtomicInteger attempts = new AtomicInteger();
+        Otp2GraphControlService failingControl = mock(Otp2GraphControlService.class);
+        when(failingControl.promoteBuiltGraph(anyString(), anyString(), anyBoolean(), anyString()))
+                .thenAnswer(_ -> {
+                    attempts.incrementAndGet();
+                    throw new IllegalStateException("bucket unavailable");
+                });
+        BatchedRequests.Batch claimed = batch(request("corr-id", "rb_rut"));
+        when(requests.claim(Otp2NetexGraphBuild.KIND)).thenReturn(claimed);
+
+        build(new BatchRunner(requests, () -> true, new InFlightWork()), failingControl, true).buildOnSchedule();
+
+        assertEquals(PROMOTION_MAX_REDELIVERIES + 1, attempts.get(), "the promotion is retried without a rebuild");
+        verify(failingControl, times(1)).recordPromotionFailure(eq(publishedGraphPath()), eq(SERIALIZATION_ID), any());
+        assertEquals(JobEvent.State.FAILED, graphBuildState(), "a published graph that nothing uses is a failed build");
+        assertEquals(1, publishedGraphPaths().size());
+        verify(requests).complete(claimed);
+        verify(requests, never()).release(any());
+        assertTrue(internalRepository.listBlobs(builtWorkDirs.getFirst()).getFiles().isEmpty(),
+                "the remote work directory was left behind");
+    }
+
+    @Test
+    void aReportThatCannotBeCopiedLeavesTheBuildWithoutOne() {
+        reportCopyFailure = new IllegalStateException("simulated report copy failure");
+
+        build(true, true).build(batch(request("corr-id", "rb_rut")), false);
+
+        assertEquals(JobEvent.State.OK, graphBuildState());
+        assertTrue(graphEvents().stream().noneMatch(event -> JobEvent.State.FAILED.equals(event.getState())));
+        assertEquals(publishedGraphPath(), rootPointer(), "the graph is current regardless");
+        assertTrue(reportRepository.listBlobs("").getFiles().isEmpty(),
+                "with no report copied, the report index has nothing to point at and is left alone");
     }
 }

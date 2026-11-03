@@ -1,6 +1,7 @@
 package no.rutebanken.marduk.rest;
 
 import jakarta.ws.rs.NotFoundException;
+import no.rutebanken.marduk.exceptions.GraphControlException;
 import no.rutebanken.marduk.exceptions.MardukException;
 import org.rutebanken.helper.organisation.NotAuthenticatedException;
 import org.slf4j.Logger;
@@ -55,6 +56,16 @@ public class MardukRestExceptionHandler {
     public ResponseEntity<String> handleUnsupportedContentType(HttpMediaTypeNotSupportedException e) {
         LOGGER.error("Detected invalid content type: {}", e.getContentType());
         return plainText(HttpStatus.UNSUPPORTED_MEDIA_TYPE, e.getMessage());
+    }
+
+    /** {@code onException(GraphControlException)}: the status the operation chose, and its message. */
+    @ExceptionHandler(GraphControlException.class)
+    public ResponseEntity<String> handleGraphControlFailure(GraphControlException e) {
+        HttpStatus status = HttpStatus.valueOf(e.getStatus());
+        if (status.is5xxServerError()) {
+            LOGGER.error("Graph control operation failed", e);
+        }
+        return plainText(status, e.getMessage());
     }
 
     @ExceptionHandler(MardukException.class)
