@@ -9,9 +9,10 @@ Marduk is a Spring Boot application that orchestrates the timetable data import 
 - **Data Formats**: NeTEx (primary), GTFS (legacy, being migrated)
 - **Architecture Pattern**: Event-driven, message-based orchestration over Google Cloud PubSub
 
-Apache Camel was removed in August 2026. `docs/camel-removal.md` records what the old routes did, what
-replaced them and which behaviour differences were deliberate; read it before concluding that something in
-the current code looks wrong.
+Apache Camel was removed in August 2026. `docs/camel-removal.md` records what replaced the routes and which
+behaviour differences were deliberate; read it before concluding that something in the current code looks
+wrong. The method shared with the other RoR migrations is the RFC
+[entur/ror-tasks#48](https://github.com/entur/ror-tasks/issues/48) (Entur internal).
 
 ## Key Concepts
 
