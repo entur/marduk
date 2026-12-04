@@ -45,7 +45,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import static no.rutebanken.marduk.Constants.*;
 
 /**
- * Route combining netex exports per provider with stop place export for a common netex export for Norway.
+ * Route combining netex exports per provider with stop place export, and optionally a fare zone export, for a common
+ * netex export for Norway.
  * <p>
  * When the dual DatedServiceJourney export is enabled (see {@link NetexDsjExportConfig}), the aggregated export is
  * built twice, from the legacy (NeTEx 1.15 structure) and from the new (NeTEx 1.16 structure) per-provider exports, and stored in the
@@ -81,6 +82,10 @@ public class Otp2NetexExportMergedRouteBuilder extends BaseRouteBuilder {
      */
     private static final String PROP_STOPS_ARCHIVE = "RutebankenNetexExportStopsArchive";
     /**
+     * The fare zone export, downloaded once and used as is in every variant, when configured.
+     */
+    private static final String PROP_FARE_ZONES_ARCHIVE = "RutebankenNetexExportFareZonesArchive";
+    /**
      * The per-provider export file names to aggregate, derived once for the whole export from the snapshotted
      * published providers.
      */
@@ -90,6 +95,16 @@ public class Otp2NetexExportMergedRouteBuilder extends BaseRouteBuilder {
 
     @Value("${netex.export.stop.place.blob.path:tiamat/Full_latest.zip}")
     private String stopPlaceExportBlobPath;
+
+    /**
+     * Fare zone export added to the aggregated export, for instance {@code farezones/Current_latest.zip}. Empty to
+     * leave it out.
+     */
+    @Value("${netex.export.fare.zone.blob.path:}")
+    private String fareZoneExportBlobPath;
+
+    @Value("${netex.export.fare.zones.file.prefix:_farezones}")
+    private String netexExportFareZonesFilePrefix;
 
     @Value("${netex.export.file.path:netex/rb_norway-aggregated-netex.zip}")
     private String netexExportMergedFilePath;
@@ -133,6 +148,7 @@ public class Otp2NetexExportMergedRouteBuilder extends BaseRouteBuilder {
 
                 .doTry()
                 .to("direct:otp2FetchStopsNetexExport")
+                .to("direct:otp2FetchFareZonesNetexExport")
                 .to("direct:otp2BuildMergedNetexExports")
                 // Use wire tap to avoid replacing body
                 .wireTap("direct:otp2ReportExportMergedNetexOK")
@@ -233,6 +249,23 @@ public class Otp2NetexExportMergedRouteBuilder extends BaseRouteBuilder {
                 .stop()
                 .routeId("otp2-netex-export-fetch-latest-for-stops");
 
+        from("direct:otp2FetchFareZonesNetexExport")
+                .choice()
+                .when(constant(isFareZoneExportEnabled()))
+                    .log(LoggingLevel.DEBUG, getClass().getName(), correlation() + "Fetching " + fareZoneExportBlobPath)
+                    .setHeader(FILE_HANDLE, constant(fareZoneExportBlobPath))
+                    .to("direct:getBlob")
+                    .choice()
+                    .when(body().isNotEqualTo(null))
+                        .process(e -> e.setProperty(PROP_FARE_ZONES_ARCHIVE, e.getIn().getBody(byte[].class)))
+                    .otherwise()
+                        .log(LoggingLevel.WARN, getClass().getName(), correlation() + "No fare zone export found at " + fareZoneExportBlobPath + ", unable to create merged Netex for Norway")
+                        .process(e -> JobEvent.systemJobBuilder(e).state(JobEvent.State.FAILED).build()).to("direct:updateStatus")
+                        .stop()
+                    .endChoice()
+                .end()
+                .routeId("otp2-netex-export-fetch-latest-for-fare-zones");
+
         from("direct:otp2MergeNetex")
                 .log(LoggingLevel.DEBUG, getClass().getName(), correlation() + "Merging Netex files for all providers and stop place registry.")
                 .to("direct:otp2PackMergedNetex")
@@ -313,8 +346,13 @@ public class Otp2NetexExportMergedRouteBuilder extends BaseRouteBuilder {
      * only to deflate them again was by far the dominant cost of this route. The archives are merged in the order of
      * {@code PROP_PROVIDER_EXPORT_FILES}, and the entries of each in physical order, so the aggregated export is
      * reproducible. The stop place export comes last, because its entries used to be copied into the unpacked
-     * folder after the provider exports and therefore won over an entry of the same name.
+     * folder after the provider exports and therefore won over an entry of the same name. The fare zone export, when
+ * configured, follows the stop place export.
      */
+    private boolean isFareZoneExportEnabled() {
+        return fareZoneExportBlobPath != null && !fareZoneExportBlobPath.isBlank();
+    }
+
     private void buildAggregatedExport(Exchange e) throws IOException {
         @SuppressWarnings("unchecked")
         Map<String, byte[]> archives = e.getProperty(PROP_PROVIDER_ARCHIVES, Map.class);
@@ -337,6 +375,14 @@ public class Otp2NetexExportMergedRouteBuilder extends BaseRouteBuilder {
             }
             plan.addRenamed(RawZipMerger.Source.of(stopPlaceExportBlobPath, stops), netexExportStopsFilePrefix, ".xml");
             archiveCount++;
+            if (isFareZoneExportEnabled()) {
+                byte[] fareZones = e.getProperty(PROP_FARE_ZONES_ARCHIVE, byte[].class);
+                if (fareZones == null) {
+                    throw new MardukException("No fare zone export available, unable to create merged Netex for Norway");
+                }
+                plan.addRenamed(RawZipMerger.Source.of(fareZoneExportBlobPath, fareZones), netexExportFareZonesFilePrefix, ".xml");
+                archiveCount++;
+            }
 
             RawZipMerger.Result result = plan.writeTo(target);
             log.info("[correlationId={}] Built the combined Netex for Norway from {} archives: {} entries, {} bytes, {} duplicate entry name(s)",
