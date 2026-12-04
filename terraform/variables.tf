@@ -102,6 +102,10 @@ variable "damu_service_account" {
   description = "The service account of the damu application"
 }
 
+variable "otp2int_service_account" {
+  description = "The service account of the otp2 international application"
+}
+
 variable "marduk_storage_bucket" {
   description = "The main marduk bucket, holding the NeTEx and GTFS datasets. Not managed by this Terraform"
 }
