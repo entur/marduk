@@ -99,6 +99,9 @@ data:
 
     # StopPlace Netex export
     netex.export.stop.place.blob.path={{ .Values.netex.export }}
+    {{- if .Values.netex.fareZoneExport }}
+    netex.export.fare.zone.blob.path={{ .Values.netex.fareZoneExport }}
+    {{- end }}
 
     # Actuator
     management.server.port=9001
