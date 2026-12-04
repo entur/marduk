@@ -81,3 +81,9 @@ resource "google_storage_bucket_iam_member" "damu_storage_object_user" {
   role   = "roles/storage.objectUser"
   member = var.damu_service_account
 }
+
+resource "google_storage_bucket_iam_member" "otp2int_internal_storage_reader" {
+  bucket = google_storage_bucket.storage_bucket.name
+  role   = "roles/storage.objectViewer"
+  member = var.otp2int_service_account
+}

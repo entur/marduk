@@ -7,4 +7,5 @@ servicelinker_service_account            = "serviceAccount:application@ent-servi
 servicelinker_terraform_service_account  = "serviceAccount:gh-servicelinker-de-231b-tst@ent-github-shr.iam.gserviceaccount.com"
 nisaba_service_account                   = "serviceAccount:application@ent-nisaba-tst.iam.gserviceaccount.com"
 damu_service_account                     = "serviceAccount:application@ent-damu-tst.iam.gserviceaccount.com"
+otp2int_service_account                  = "serviceAccount:application@ent-otp2int-tst.iam.gserviceaccount.com"
 marduk_storage_bucket                    = "marduk-test"
