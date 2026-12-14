@@ -1,15 +1,12 @@
-FROM bellsoft/liberica-openjre-alpine:25 AS builder
+FROM gcr.io/distroless/java25-debian13:nonroot@sha256:1824306a43ade0e23658a606e8b6bd4422778a5e5d437cfc7c4035dce32396ca AS builder
 WORKDIR /builder
 COPY target/*-SNAPSHOT.jar application.jar
-RUN java -Djarmode=tools  -jar application.jar extract --layers --destination extracted
+RUN [ "java", "-Djarmode=tools", "-jar", "application.jar", "extract", "--layers", "--destination", "extracted" ]
 
-FROM bellsoft/liberica-openjre-alpine:25
-RUN apk update && apk upgrade && apk add --no-cache tini
+FROM gcr.io/distroless/java25-debian13:nonroot@sha256:1824306a43ade0e23658a606e8b6bd4422778a5e5d437cfc7c4035dce32396ca
 WORKDIR /deployments
-RUN addgroup appuser && adduser --disabled-password appuser --ingroup appuser
-USER appuser
 COPY --from=builder /builder/extracted/dependencies/ ./
 COPY --from=builder /builder/extracted/spring-boot-loader/ ./
 COPY --from=builder /builder/extracted/snapshot-dependencies/ ./
 COPY --from=builder /builder/extracted/application/ ./
-ENTRYPOINT [ "/sbin/tini", "--", "java", "-jar", "application.jar" ]
+ENTRYPOINT [ "java", "-jar", "application.jar" ]
