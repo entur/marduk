@@ -28,6 +28,9 @@ public class GtfsMergedExportRouteBuilderTest extends MardukRouteBuilderIntegrat
                                 .to("mock:exportMergedGtfs")
                 );
         exportMergedGtfsRouteMock.expectedMessageCount(1);
+        // GtfsExportMergedQueue is consumed by a master: singleton route, so allow time for this instance
+        // to win leader election and start consuming before asserting.
+        exportMergedGtfsRouteMock.setResultWaitTime(20000);
         context.start();
         sendBodyAndHeadersToPubSub(gtfsExportMergedQueueProducerTemplate, "test", new HashMap<>());
         exportMergedGtfsRouteMock.assertIsSatisfied();
