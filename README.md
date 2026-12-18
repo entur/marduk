@@ -54,7 +54,7 @@ If the codespace has a flexible transport dataset, its files are added to the ar
 7. **Validation of the merged dataset** ([Antu](https://github.com/entur/antu))  
 Only when step 6 added files: Antu validates the combined archive with a profile that checks the two parts against each other (this step mainly checks duplicated ids).
 8. **Publication**  
-Marduk copies the dataset to the public bucket, where it becomes available on the [Entur Open Data Portal](https://developer.entur.org/stops-and-timetable-data) as `rb_<codespace>-aggregated-netex.zip` (see [Dual NeTEx export](#dual-netex-export-during-the-netex-116-transition) for the folders).
+Marduk copies the dataset to the public bucket, where it becomes available on the [Entur Open Data Portal](https://developer.entur.org/stops-and-timetable-data) as `outbound/netex/rb_<codespace>-aggregated-netex.zip`.
 9. **After the publication**  
 Marduk requests a GTFS export of the dataset ([Damu](https://github.com/entur/damu)), a rebuild of the journey planner graph ([OpenTripPlanner](https://github.com/opentripplanner/OpenTripPlanner)) and sends a notification that a new export is available.
 

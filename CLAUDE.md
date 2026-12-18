@@ -90,7 +90,7 @@ and netex-validator-java.
 ## Other areas
 
 - `routes/netex/NetexDsj*`: dual `DatedServiceJourney` export (NeTEx 1.15 / 1.16 structure) and upgrade of 1.15
-  deliveries, see README.
+  deliveries. To be phased out.
 - `routes/flexlines/`: flexible transport datasets from Uttu or uploaded by the provider.
 - `routes/otp/otp2/`: OTP2 graph builds (Kubernetes jobs), base and candidate graphs.
 - `routes/osm/`: nightly check of the OSM extract checksum; the graph builder downloads the data itself.
