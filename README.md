@@ -1,77 +1,129 @@
 
 # Marduk
 
-Marduk orchestrates the timetable data import pipeline.
+Marduk orchestrates the import pipeline for timetable data in Entur's national journey-planning platform: it receives the datasets delivered by the data providers, has them validated and filtered, publishes them on the [Entur Open Data Portal](https://developer.entur.org/stops-and-timetable-data) and triggers the downstream exports (GTFS, journey planner graph).
+
+Marduk does not validate, filter or transform NeTEx data itself. It moves files between buckets, sends work to specialised components over Google PubSub and reacts to their status messages.
+
+> **Two import pipelines exist during a migration period.**
+> The [import pipeline](#import-pipeline) described first is the target. It filters the delivered files and publishes them without loading them into a database.
+> The [legacy import pipeline](#legacy-import-pipeline-being-phased-out), based on Chouette, is being phased out. Codespaces are migrated one at a time; the migration is planned to be complete in early 2027.
 
 # Data input channels
 Marduk receives datasets from the following channels:
-- File upload from the operator portal ([Bel](https://github.com/entur/bel))
+- File upload from the operator portal
 - File upload from the administration console ([Ninkasi](https://github.com/entur/ninkasi))
-- File transfer via a REST API
+- File transfer via a REST API (the timetable API, see `api/`)
 - Internal PubSub messaging for flight data ([Extime](https://github.com/entur/extime))
+- Flexible transport timetables edited in Nplan ([Uttu](https://github.com/entur/uttu) and [Enki](https://github.com/entur/enki)), see [Flexible transport data](#flexible-transport-data)
 
-Input data are primarily NeTEx datasets. GTFS datasets are still in use but will ultimately be migrated to NeTEx.
+Input data are NeTEx datasets that follow the [Nordic NeTEx Profile](https://enturas.atlassian.net/wiki/spaces/PUBLIC/pages/728891481/Nordic+NeTEx+Profile). NeTEx is the only input format. GTFS is produced as an export only (see step 9 of the import pipeline).
 
-# Data import workflow
-Marduk performs basic validation checks on the input files (check that the file is a valid zip archive, simple data format check) and then initiates the import workflow:
-1. Pre-validation of NeTEx data ([Antu](https://github.com/entur/antu))  
-Antu runs a set of validation rules against the NeTEx dataset (XML Schema validation, XPath queries, ...).
-2. Import of NeTEx data into the data provider timetable database ([Chouette](https://github.com/entur/chouette))  
-Chouette imports the NeTEx data into an intermediate, work-in-progress database.
-3. Validation of the imported data ([Chouette](https://github.com/entur/chouette))  
-Chouette runs a second set of validation rules on the intermediate database.
-4. Transfer from the data provider database to the central timetable database  ([Chouette](https://github.com/entur/chouette))  
-Chouette copies the timetable data from the intermediate database to the central database. The central database contains only validated data. 
-5. Validation of the transferred timetable data ([Chouette](https://github.com/entur/chouette))  
-Chouette runs the same set of validation rules as in step 3. 
-6. NeTEx export ([Chouette](https://github.com/entur/chouette))  
-Chouette exports the timetable data into a NeTEx archive.
-7. NeTEx export post-validation ([Antu](https://github.com/entur/antu))  
-Antu runs the same set of validation rules as in step 1. against the exported NeTEx dataset.
-8. Publication of validated NeTEx datasets  
-Marduk publishes the validated datasets on [Entur Open Data Portal](https://developer.entur.org/stops-and-timetable-data)
-9. Update of the journey planner graph  
-Marduk triggers a rebuild of the journey planner graph so that it reflects the latest version of timetable data ([OTP](https://github.com/opentripplanner))
+Marduk performs basic checks on a received file (valid zip archive, file names and encoding, data format, not a duplicate of an earlier delivery) before starting the import.
 
-# Periodic timetable data revalidation
-Some NeTEx validation rules are time-dependent, in particular those that rely on external reference data such as the [Norwegian Stop Place Register](https://stoppested.entur.org/).
-It is necessary to revalidate periodically the imported datasets to guarantee that they still refer to valid stop places. Revalidation allows also for pruning expired data, such as trip  whose effective date is in the past.  
-Marduk schedules a nightly revalidation of every dataset which triggers a regeneration of each NeTEx export file. Expired data are removed from the new exports.
+# Import pipeline
 
-# Dual NeTEx export during the NeTEx 1.16 transition
-NeTEx 1.16 ([netex-java-model 2.0.16](https://github.com/entur/netex-java-model/releases/tag/v2.0.16)) changes the structure of `DatedServiceJourney` in a non backward-compatible way.
-While consumers migrate, Marduk publishes every dataset (and the Norway aggregated export) in three folders of the public bucket:
-* `outbound/netex-dsj-new/`: the dataset as exported by the import pipeline, with the NeTEx 1.16 `DatedServiceJourney` structure (`replacedJourneys`)
-* `outbound/netex-dsj-legacy/`: the dataset with the NeTEx 1.15 `DatedServiceJourney` structure (repeated `DatedServiceJourneyRef`), produced by the `NeTExDowngrader` (the stop place export contains no `DatedServiceJourney` and is not transformed)
-* `outbound/netex/`: the default folder, a copy of the variant selected by `netex.export.dsj.default.variant` (`legacy` first, then `new`)
+```mermaid
+flowchart TD
+    A[Delivery from the data provider] --> B[1. Pre-validation - Antu]
+    B -->|failed| X[Rejected: the previous publication stays]
+    B -->|ok| C[2. Archive of the delivery - Nisaba]
+    C --> D[3. Service links - Servicelinker]
+    D --> E[4. Filtering - Ashur]
+    E --> F[5. Validation of the filtered dataset - Antu]
+    F -->|failed| X
+    F -->|ok| G[6. Merge with the flexible transport dataset]
+    G --> H[7. Validation of the merged dataset - Antu]
+    H -->|failed| X
+    H -->|ok| I[8. Publication]
+    I --> J[9. GTFS export, journey planner graph, notifications]
+```
 
-`legacy` and `new` name the `DatedServiceJourney` replacement structure, not the NeTEx version of the dataset. Only the datasets that contain replacement information are converted; a dataset without it is copied between the folders unchanged and keeps the NeTEx version the pipeline exported, which is NeTEx 1.16 once Chouette has migrated. A legacy folder therefore holds a mix of NeTEx versions, all of them free of the 1.16 replacement structure.
+1. **Pre-validation** ([Antu](https://github.com/entur/antu))  
+Antu validates the delivered dataset against the XML Schema and the Nordic NeTEx Profile.
+2. **Archive of the delivery** ([Nisaba](https://github.com/entur/nisaba))  
+The delivery that passed pre-validation is handed over to Nisaba, which announces it to internal consumers. It is also kept as the *last successfully pre-validated dataset* of the codespace, the input of the [nightly revalidation](#nightly-revalidation).
+3. **Service links** ([Servicelinker](https://github.com/entur/servicelinker))  
+Servicelinker adds the `ServiceLink`s (the path between two consecutive stops) that the provider did not deliver, and leaves existing ones untouched. The step is configured per provider and per transport mode and can be switched off. It is not blocking: if it fails, the pipeline continues with the delivery as it was.
+4. **Filtering** ([Ashur](https://github.com/entur/ashur), built on [netex-tools](https://github.com/entur/netex-tools))  
+Ashur removes what must not or need not be published.
+5. **Validation of the filtered dataset** ([Antu](https://github.com/entur/antu))  
+Antu validates the output of Ashur with the same profile as in step 1.
+6. **Merge with the flexible transport dataset**  
+If the codespace has a flexible transport dataset, its files are added to the archive. Files are added as they are; no object is merged or rewritten.
+7. **Validation of the merged dataset** ([Antu](https://github.com/entur/antu))  
+Only when step 6 added files: Antu validates the combined archive with a profile that checks the two parts against each other (this step mainly checks duplicated ids).
+8. **Publication**  
+Marduk copies the dataset to the public bucket, where it becomes available on the [Entur Open Data Portal](https://developer.entur.org/stops-and-timetable-data) as `rb_<codespace>-aggregated-netex.zip` (see [Dual NeTEx export](#dual-netex-export-during-the-netex-116-transition) for the folders).
+9. **After the publication**  
+Marduk requests a GTFS export of the dataset ([Damu](https://github.com/entur/damu)), a rebuild of the journey planner graph ([OpenTripPlanner](https://github.com/opentripplanner/OpenTripPlanner)) and sends a notification that a new export is available.
 
-The two other export channels follow the same principle:
-* the private export (NeTEx with blocks) is stored in the internal bucket both as produced (`chouette/netex-with-blocks/`) and as a legacy copy (`chouette/netex-with-blocks-dsj-legacy/`). When the request does not specify a variant, the timetable API download endpoint returns the variant selected by `netex.export.dsj.api.default.variant` (`legacy` first, then `new`); the query parameter `dsjcompatibility=new` selects the NeTEx 1.16 structure and `dsjcompatibility=legacy` the NeTEx 1.15 structure.
-* the original dataset uploaded to Nisaba (`imported/`) is accompanied by a legacy copy in `imported-dsj-legacy/`.
+Every step reports its progress to the job status service ([Nabu](https://github.com/entur/nabu)), which is what the data provider sees in the operator portal.
 
-Only the datasets of the codespaces listed in `netex.dsj.codespaces` (VYG, GOA, SJN) contain DatedServiceJourneys with replacement information, the only construct that differs between NeTEx 1.15 and 1.16; the legacy variant of the other datasets is a plain copy.
+## What the pipeline changes in a delivery
 
-Once the import pipeline works with NeTEx 1.16 (`netex.import.dsj.upgrade.enabled`), datasets uploaded by these codespaces that still contain NeTEx 1.15 files are upgraded to NeTEx 1.16 with the `NeTExUpgrader` right after the file classification; the upgraded dataset replaces the uploaded file.
+The published files are the delivered files, with a limited set of changes:
+- **Removed by Ashur:** journeys outside the publication window, objects the provider marked as not public, elements outside the scope of the publication (vehicle blocks, for example), and the objects that nothing refers to once these are gone.
+- **Added by ServiceLinker**: the `ServiceLink`s the provider did not deliver.
+- **Merged by Marduk**: the files of the flexible transport dataset.
 
-Since the upgrade overwrites the uploaded file, the dataset is first copied as it was uploaded next to the upgraded one, in the same folder of the internal bucket, under the same name postfixed by `-original-v115` (`inbound/received/rb_vyg/netex.zip` → `inbound/received/rb_vyg/netex-original-v115.zip`). The copy is only taken when the upgrade actually converted a file, so a dataset already in NeTEx 1.16 leaves none; it is listed and downloaded through the timetable API like any other file of the provider, and the next upgrade of that dataset replaces it.
+The exact filtering rules, and the few elements Ashur normalises, are documented in [Ashur](https://github.com/entur/ashur).
 
-The dual export is controlled by `netex.export.dsj.enabled`. The current exports of all providers can be (re)distributed to the three folders (and the private exports downgraded) with `POST /timetable_admin/export/netex/dsj` (or `POST /timetable_admin/{providerId}/export/netex/dsj` for a single provider).
+As a consequence **the Open Data portal holds several NeTEx versions**, because each dataset keeps the version its provider declared in `PublicationDelivery/@version`.
 
-# GTFS export
-In addition to orchestrating NeTEx data export, Marduk triggers also an export of GTFS data ([Damu](https://github.com/entur/damu)) 
+## Validation stages and profiles
 
-# Integration with flexible transport data
-Marduk merges the NeTEx datasets containing flexible timetables generated in NPlan ([Uttu](https://github.com/entur/uttu) and [Enki](https://github.com/entur/enki)) with those generated in Chouette.
+Marduk asks Antu for a validation at several stages and names the validation profile to apply:
 
-# Journey planner street graph update
-[OpenTripPlanner](https://github.com/opentripplanner) relies on OpenStreetMap data to calculate the first/last leg of a journey (walk from start point or to destination point).
-Marduk schedules a nightly download of OpenStreetMap data that in turn is used by OpenTripPlanner to build an updated street graph.
+| Stage | Dataset | Antu profile |
+|---|---|---|
+| Pre-validation, nightly revalidation | the delivery | `Timetable` |
+| Validation of the filtered dataset | output of Ashur | same as pre-validation |
+| Validation of a flexible transport dataset | export from Nplan | `TimetableFlexibleTransport` |
+| | dataset uploaded by the provider | `ImportTimetableFlexibleTransport` |
+| Validation of the merged dataset | filtered dataset + flexible transport dataset | `TimetableFlexibleTransportMerging` |
 
-# Deployment
+Marduk continues only when Antu reports the dataset as valid. Otherwise the pipeline stops for that delivery, the provider is informed through the job status, and **the dataset published earlier for the codespace stays in place**.
 
-EnTur deploys Marduk using [Harness](https://app.harness.io/ng/account/8VwWgE0WRK67_PWDpkooNA/all/cd/orgs/entur/projects/ror/services/marduk)
+## Nightly revalidation
+Some validation rules depend on the date or on reference data that changes, in particular the [Norwegian Stop Place Register](https://stoppested.entur.org/). A dataset that was valid when delivered may refer to a stop place that has since been closed. The publication window of step 4 also moves forward every day.
+
+Every night Marduk takes the last successfully pre-validated delivery of each codespace and runs it through the whole pipeline again, from step 1 (the delivery is not archived a second time). The published file is therefore replaced every night even when the provider delivered nothing: journeys that have left the publication window disappear from it, and service links are computed again.
+
+If the nightly run fails, for instance because the stop place register changed, the file published the day before stays in place.
+
+## Flexible transport data
+A codespace can have a second dataset with flexible transport timetables (`FlexibleLine`s). It comes from one of two sources:
+- an export from Nplan ([Uttu](https://github.com/entur/uttu) and [Enki](https://github.com/entur/enki)), Entur's editor for flexible transport;
+- a NeTEx dataset uploaded by the provider.
+
+The flexible transport dataset is validated on its own, kept next to the main dataset and added to it at step 6. Each of the two parts triggers a new merge and publication when it is renewed; the other part is taken as it was last produced. The flexible transport dataset does not go through Ashur: its content, including journeys in the past, is published as received.
+
+## Private export
+Providers that deliver vehicle blocks can retrieve them through the timetable API. For these providers the delivery is filtered a second time with a profile that keeps the `VehicleScheduleFrame` and the journeys that are not public. The result is validated by Antu and stored in a private bucket. It is never copied to the public folders.
+
+## Norway-wide exports
+Marduk also assembles the published datasets of all codespaces, together with the stop place and fare zone exports of the stop place register, into the aggregated NeTEx export for Norway, and merges the GTFS exports produced by Damu.
+
+# Legacy import pipeline (being phased out)
+
+> Data providers are progressively migrated to the new import pipeline. The legacy import pipeline will be phased out in early 2027.
+
+The legacy pipeline loads the delivery into a timetable database ([Chouette](https://github.com/entur/chouette)) and generates the published NeTEx files from that database:
+
+1. Pre-validation of the delivery ([Antu](https://github.com/entur/antu)), as in the import pipeline.
+2. Import into the provider's work-in-progress database (Chouette).
+3. Validation of the imported data (Chouette).
+4. Transfer from the provider's database to the central timetable database, which contains only validated data (Chouette).
+5. Validation of the transferred data (Chouette), with the same rules as in step 3.
+6. NeTEx export from the central database (Chouette).
+7. Validation of the exported dataset (Antu), with the same profile as in step 1.
+8. Merge with the flexible transport dataset, validation of the merged dataset and publication, as in steps 6 to 9 of the import pipeline.
+
+The nightly revalidation validates the last delivery with Antu, validates the central database with Chouette and generates the export again. The private export with blocks is a second Chouette export.
+
+# Journey planner graph
+After each publication Marduk requests a new transit graph from the [OpenTripPlanner](https://github.com/opentripplanner/OpenTripPlanner) graph builder. The OpenStreetMap extract used for the street network is downloaded and cached by a separate Entur service, `osm-data`, which stores it in a bucket together with its checksum. Marduk checks periodically whether that checksum has changed and requests a new street graph when it has. The graph builder reads the extract from the `osm-data` bucket itself.
 
 # Local environment configuration
 
