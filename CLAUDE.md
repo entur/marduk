@@ -1,147 +1,138 @@
 # Marduk - AI Assistant Guide
 
-## Project Overview
+Marduk is a Spring Boot / Apache Camel application that orchestrates Entur's timetable data import pipeline. It
+validates, filters and transforms nothing itself: it moves files between GCS buckets, sends work to other components
+over Google PubSub and reacts to their status messages.
 
-Marduk is a Spring Boot application that orchestrates the timetable data import pipeline for Entur (Norwegian public transport). It manages the entire workflow from receiving timetable data files through validation, import, transformation, and publication to updating journey planner graphs.
+`README.md` is the public description of the pipeline (read by data providers and data consumers). Keep it in step
+with the code when a pipeline stage, a validation profile or a published folder changes.
 
-### Core Purpose
-- **Primary Role**: Backend integration orchestrator for public transport timetable data
-- **Data Formats**: NeTEx (primary), GTFS (legacy, being migrated)
-- **Architecture Pattern**: Event-driven, message-based orchestration using Apache Camel
+Keep Marduk's documentation to orchestration. What Antu validates (rules, severities, XML Schema versions) and what
+Ashur filters belong in the README of those repositories; link to them instead of repeating details here.
 
-## Key Concepts
+## Two import pipelines
 
-### 1. Apache Camel Routes
-The application is built around Apache Camel routes. Each `*RouteBuilder` class defines one or more integration routes:
+Two pipelines coexist until the last provider is migrated (target: early 2027).
 
-- **Route Definition**: Uses Camel DSL in `configure()` method
-- **Route IDs**: Each route has a unique `.routeId("route-name")`
-- **Direct Endpoints**: Internal routes use `direct:routeName` for synchronous calls
-- **PubSub Endpoints**: Async messaging via `google-pubsub:{{project.id}}:QueueName`
-- **Message Headers**: Extensive use of headers defined in `Constants.java`
+| | Import pipeline (target) | Legacy import pipeline |
+|---|---|---|
+| Name in the code | "experimental import" | Chouette |
+| Stages | Antu → Nisaba → Servicelinker → Ashur → Antu → flex merge → Antu → publish | Antu → Chouette import / validate / transfer / validate / export → Antu → flex merge → Antu → publish |
+| Published files | the delivered files, filtered | regenerated from the Chouette database |
+| Code | `routes/experimental/` and the `shouldRunExperimentalImport` branches | `routes/chouette/` |
 
-### 2. Data Import Workflow (9 Steps)
+- A codespace uses the import pipeline when `marduk.experimental-import.enabled` is true **and** the provider has
+  `chouetteInfo.enableExperimentalImport` set in the provider register (Baba). The decision is
+  `ExperimentalImportHelpers.shouldRunExperimentalImport`.
+- "Experimental" is a historical name. In documentation, call the two "import pipeline" and "legacy import pipeline".
+- Do not add features to the legacy pipeline. When a change touches a shared stage (pre-validation, merge,
+  publication, nightly validation), check both branches.
+- The provider flag is read again at every stage, not once per import. Toggling it while an import is in flight
+  sends the remaining stages down the other branch, where the expected input file does not exist.
 
-1. **Pre-validation**: NeTEx XML validation via Antu service
-2. **Import**: Load data into provider's work-in-progress database (Chouette)
-3. **Validation**: Run validation rules on imported data
-4. **Transfer**: Copy validated data to central timetable database
-5. **Validation**: Re-validate transferred data
-6. **NeTEx Export**: Generate NeTEx files from database
-7. **Post-validation**: Validate exported NeTEx files
-8. **Publication**: Publish validated datasets to Open Data Portal
-9. **Graph Update**: Trigger OpenTripPlanner graph rebuild
+## Import pipeline: stage → code
 
-### 3. Message Flow Pattern
+| Stage | Entry point | Message / header |
+|---|---|---|
+| File received, classified, DSJ upgrade | `routes/file/`, `NetexDsjUpgradeRouteBuilder` | `ProcessFileQueue` |
+| Pre-validation request | `FileClassificationRouteBuilder` (`direct:setNetexValidationProfile`) | `AntuNetexValidationQueue`, stage `VALIDATION_STAGE_PREVALIDATION` |
+| Every Antu answer | `AntuNetexValidationStatusRouteBuilder` (`direct:antuNetexValidationComplete`) | `AntuNetexValidationStatusQueue`, body `started` / `ok` / `failed` / `timeout` |
+| Archive of the delivery | `direct:uploadOriginalDatasetToNisaba` | Nisaba exchange bucket |
+| Service links | `ServicelinkerEnrichmentStatusRouteBuilder` | `ServicelinkerInboundQueue` → `ServicelinkerStatusQueue` |
+| Filtering | `direct:ashurNetexFilterAfterPreValidation`, `AshurFilteringStatusRouteBuilder` | `FilterNetexFileQueue` → `FilterNetexFileStatusQueue`, profile `StandardImportFilter` |
+| Validation of the filtered dataset | `direct:triggerAntuPostValidation` | stage `VALIDATION_STAGE_EXPORT_NETEX_POSTVALIDATION` |
+| Merge with flexible lines | `NetexMergeChouetteWithFlexibleLineExportRouteBuilder` | `ChouetteMergeWithFlexibleLinesQueue` |
+| Validation of the merged dataset | `direct:antuMergedNetexPostValidation` | stage `VALIDATION_STAGE_EXPORT_MERGED_POSTVALIDATION`, profile `TimetableFlexibleTransportMerging` |
+| Publication and follow-ups | `PublishMergedNetexRouteBuilder` | `PublishMergedNetexQueue` → DSJ distribution, `Otp2GraphBuildQueue`, Damu, notification |
+| Blocks export | `ExportNetexBlocksQueueRouteBuilder` | `ExportNetexBlocksQueue`, profile `IncludeBlocksAndRestrictedJourneysFilter` |
+| Nightly revalidation | `ChouetteValidationRouteBuilder` (`antu-nightly-prevalidation-quartz`) | stage `VALIDATION_STAGE_NIGHTLY_VALIDATION` |
 
-```
-File Upload → InboundQueue → ProcessFileQueue → Classification → 
-Validation → Import → Export → Publication → OTP Graph Update
-```
+`AntuNetexValidationStatusRouteBuilder` is the hub: one `choice()` on the validation stage header, with a branch per
+pipeline for the stages they share. Start there when tracing what happens after a validation.
 
-Each step communicates via PubSub queues and updates job status.
+Several names still say "Chouette" although both pipelines use them (`ChouetteMergeWithFlexibleLinesQueue`,
+`CHOUETTE_REFERENTIAL`, `ChouetteValidationRouteBuilder` for the nightly trigger, `ChouetteInfo`). Do not infer the
+pipeline from a name.
 
-### 4. Provider System
-- Each transport operator is a `Provider` with unique configuration
-- Stored in external service (Baba) and cached locally
-- Provider-specific settings: referential, auto-import flag, validation config
+## Things that are easy to break
 
-### 5. Idempotency
-- Files tracked by name and MD5 checksum in PostgreSQL
-- Duplicate files rejected automatically
-- Implemented via `IdempotentRepositoryService`
+- **`rb_` prefix.** Until the pre-validation status is sent, `DATASET_REFERENTIAL` / `CHOUETTE_REFERENTIAL` hold the
+  bare codespace; `direct:ashurNetexFilterAfterPreValidation` then prefixes both with `rb_`. The order matters: the
+  links to the Antu report in the operator portal depend on the unprefixed value. This is why the pre-validation
+  branches end with `.stop()`.
+- **Correlation id in blob paths.** The import pipeline has no equivalent of Chouette's per-referential lock, so every
+  intermediate path contains the correlation id (`ExperimentalImportHelpers.pathTo...`). A new intermediate file must
+  follow the same rule, or two imports of one codespace overwrite each other.
+- **Merge triggered from the flexible side.** A flexible dataset import carries its own correlation id, so the merge
+  cannot find the Ashur output under that id and falls back to the stable path `latest-without-blocks`. That path must
+  never receive the output of the blocks profile.
+- **Filtering report check.** `AshurFilteringReportValidator` fails the job (`FILTERING_PROFILE_MISMATCH`) when the
+  report of a standard filtering names another profile or counts `Block` entities. It protects the public export from
+  receiving blocks and non-public journeys; do not weaken it.
+- **Servicelinker is not blocking.** A `failed` status continues to Ashur with the original file. Linking is skipped
+  when `servicelinker.linkingEnabled` is false or the provider's `generateMissingServiceLinksForModes` is an empty set
+  (`null` means all modes).
+- **Nightly revalidation** reuses the last successfully pre-validated delivery
+  (`last-prevalidated-files/`) and does not upload it to Nisaba again.
+- **Nested `choice()` in Camel 4.** `endChoice()` pops one level only. Every nested `choice()` / `filter()` inside a
+  `when()` must be closed with `.end()` before `.endChoice()`, otherwise the following `when`s attach to the inner
+  block without any error. Prefer a sub-route over nesting.
+- **PubSub** delivers at least once and out of order. Status handlers must tolerate duplicates and reordering.
+- `ashur.filteringEnabled` exists in the Helm values and the config map but is read nowhere in the Java code.
 
-## External System Integration
+## Validation profiles
 
-### Antu
-- **Purpose**: NeTEx validation service
-- **Communication**: REST API calls
-- **Route**: `AntuNetexValidationStatusRouteBuilder`
+Set in the `EnturValidationProfile` header: `Timetable` (default), `TimetableSweden`, `TimetableFinland` (by codespace,
+`direct:setNetexValidationProfile`), `TimetableFlexibleTransport` (Uttu export), `ImportTimetableFlexibleTransport`
+(uploaded flexible dataset), `TimetableFlexibleTransportMerging` (merged dataset). Rules and severities live in Antu
+and netex-validator-java.
 
-### Chouette
-- **Purpose**: Timetable data import/export/validation engine
-- **Communication**: REST API (JSON payloads)
-- **Routes**: All classes in `routes/chouette/`
+## Other areas
 
-### Damu
-- **Purpose**: GTFS export generator
-- **Communication**: PubSub messages
-- **Route**: `DamuExportGtfsStatusRouteBuilder`
+- `routes/netex/NetexDsj*`: dual `DatedServiceJourney` export (NeTEx 1.15 / 1.16 structure) and upgrade of 1.15
+  deliveries, see README.
+- `routes/flexlines/`: flexible transport datasets from Uttu or uploaded by the provider.
+- `routes/otp/otp2/`: OTP2 graph builds (Kubernetes jobs), base and candidate graphs.
+- `routes/osm/`: nightly check of the OSM extract checksum; the graph builder downloads the data itself.
+- `routes/gtfs/`, `DamuExportGtfsStatusRouteBuilder`: GTFS export by Damu and the merged GTFS.
+- `rest/`, `api/`: admin API and timetable API (OpenAPI specifications in `api/`).
+- `routes/status/`: `JobEvent`, sent to the job status service (Nabu) and shown in the operator portal.
 
-### OpenTripPlanner (OTP)
-- **Purpose**: Journey planning graph builder
-- **Communication**: File-based (GCS), Kubernetes API
-- **Routes**: Classes in `routes/otp/`
+## External components
 
-### Uttu/Enki
-- **Purpose**: Flexible transport timetable editors
-- **Integration**: Merges their NeTEx exports with Chouette exports
+| Component | Role | Exchange with Marduk |
+|---|---|---|
+| Antu | NeTEx validation | PubSub, Antu exchange bucket |
+| Ashur (netex-tools) | filtering of the delivered dataset | PubSub, Ashur exchange bucket |
+| Servicelinker | adds missing `ServiceLink`s | PubSub, Servicelinker exchange bucket |
+| Nisaba | announces deliveries on Kafka | Nisaba exchange bucket |
+| Chouette (legacy) | timetable database, import / export | REST, job polling |
+| Damu | NeTEx → GTFS | PubSub |
+| Uttu / Enki | flexible transport editor (Nplan) | exchange bucket |
+| Baba / Nanna | provider register | REST, cached in `ProviderRepository` |
+| Nabu | job status | PubSub |
+| OTP2 graph builder | journey planner graph | Kubernetes jobs, graph bucket |
 
-## Scheduled Jobs
+## Conventions
 
-- Uses Quartz scheduler via Camel
-- Nightly revalidation of datasets
-- OSM data refresh
-- Old job cleanup in Chouette
+- Routes: one `*RouteBuilder` per concern, `routeId` in lowercase-with-hyphens, log lines prefixed with
+  `correlation()`.
+- Header and queue names come from `Constants.java`; do not inline strings.
+- Every stage reports `PENDING` / `STARTED` / `OK` / `FAILED` with `JobEvent.providerJobBuilder(...)` followed by
+  `direct:updateStatus`. A stage that ends without a status leaves the job hanging in the operator portal.
+- No provider-specific logic in the code; behaviour per provider comes from the provider register or from a
+  configuration property that lists codespaces.
+- Uploaded files are deduplicated by name and checksum (`IdempotentRepositoryService`, PostgreSQL).
 
-## Code Style Guidelines
-
-1. **Minimal Comments**: Code is self-documenting with clear method names
-2. **Route IDs**: Always use lowercase-with-hyphens
-3. **Logging**: Include `correlation()` prefix for traceability
-4. **Constants**: Never hardcode strings, use `Constants.java`
-5. **Error Handling**: Always handle exceptions at route level
-6. **Headers**: Use typed header access: `header(PROVIDER_ID, Long.class)`
-
-## Troubleshooting
-
-### Common Issues
-
-1. **Provider Repository Not Available**: App waits on startup until provider service responds
-2. **PubSub Emulator**: Must run on port 8085 for local development
-3. **Database**: Auto-created via Flyway if `spring.flyway.enabled=true`
-4. **File Encoding**: Strict UTF-8 validation for NeTEx files
-
-### Debug Tips
-
-- Enable route tracing: `camel.main.tracing=true`
-- Check PubSub dead letter queue for failed messages
-- Review job status in status tracking system
-- Check blob storage for intermediate files
-
-## Building and Running
+## Build and test
 
 ```bash
-# Build
-./mvnw clean package
-
-# Run locally
-java -Xmx500m \
-  -Dspring.config.location=/path/to/application.properties \
-  -Dfile.encoding=UTF-8 \
-  -jar target/marduk-0.0.1-SNAPSHOT.jar
-
-# Run tests
-./mvnw test
+./mvnw clean package          # build
+./mvnw test                   # all tests
+./mvnw test -Dtest=ClassName  # one test class
 ```
 
-## Related Projects (Entur Ecosystem)
-
-- **Bel**: Operator portal for file uploads
-- **Ninkasi**: Administration console
-- **Baba**: Provider repository service
-- **Antu**: NeTEx validation service
-- **Chouette**: Timetable database and transformation engine
-- **Damu**: GTFS export generator
-- **Uttu/Enki**: Flexible transport timetable editors
-- **OTP**: OpenTripPlanner journey planner
-
-## Additional Notes for AI Assistants
-
-- This is a production system handling critical public transport data
-- Changes must maintain backward compatibility with external systems
-- All file operations should preserve idempotency
-- PubSub message ordering is not guaranteed - design for eventual consistency
-- Provider configuration is external - never hardcode provider-specific logic
-- The workflow is complex but well-structured - follow existing patterns
-- When modifying routes, ensure error handling and status updates are maintained
+- There is no prettier / formatting profile in this repository.
+- Integration tests use Testcontainers (PostgreSQL, PubSub emulator); Docker must be running.
+- Local run: see "Local environment configuration" in `README.md`. The application waits at startup until the
+  provider register answers.
