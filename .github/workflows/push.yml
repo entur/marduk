@@ -94,7 +94,7 @@ jobs:
       # exists in the cluster, which is fine. Anything earlier (wrong class file version, a flag the
       # JRE rejects) never gets that far.
       - run: |
-          opts=$(yq '.common.configmap.data.JDK_JAVA_OPTIONS' helm/marduk/values.yaml \
+          opts=$(yq '.common.container.env[] | select(.name == "JDK_JAVA_OPTIONS") | .value' helm/marduk/values.yaml \
                  | sed 's#-Dspring.config.location=[^ ]*##')
           # An empty or truncated lift would still let the app log "using Java", so fail loudly here
           # instead of silently degrading the gate to a flagless run.
