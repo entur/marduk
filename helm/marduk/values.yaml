@@ -7,6 +7,28 @@ common:
   deployment:
     replicas: 2
   container:
+    env:
+      # JVM flags. The java launcher reads JDK_JAVA_OPTIONS and logs it once at start ("Picked up ...").
+      # The value is in the pod spec, so a change rolls the pods and needs no new image.
+      # IgnoreUnrecognizedVMOptions keeps the JVM starting if this chart is ever deployed against a
+      # pre-JDK-24 image: --sun-misc-unsafe-memory-access does not exist there and would otherwise
+      # kill the launcher before any log line.
+      - name: JDK_JAVA_OPTIONS
+        value: >-
+          -server
+          -Xss512k
+          -Xmx5g
+          -XX:+UseParallelGC
+          -XX:GCTimeRatio=4
+          -XX:AdaptiveSizePolicyWeight=90
+          -XX:MinHeapFreeRatio=20
+          -XX:MaxHeapFreeRatio=40
+          -XX:ActiveProcessorCount=2
+          -XX:+IgnoreUnrecognizedVMOptions
+          --enable-native-access=ALL-UNNAMED
+          --sun-misc-unsafe-memory-access=allow
+          -Dspring.config.location=/etc/application-config/application.properties
+          -Dfile.encoding=UTF-8
     labels: { customLogRetention: enabled }
     forceReplicas: 2
     image: <+artifacts.primary.image>
@@ -84,17 +106,6 @@ common:
     enabled: true
   configmap:
     data:
-      # IgnoreUnrecognizedVMOptions keeps the JVM starting if this chart is ever deployed against a
-      # pre-JDK-24 image: --sun-misc-unsafe-memory-access does not exist there and would otherwise
-      # kill the launcher before any log line.
-      JDK_JAVA_OPTIONS:
-        -server -Xss512k -Xmx5g -XX:+UseParallelGC -XX:GCTimeRatio=4
-        -XX:AdaptiveSizePolicyWeight=90 -XX:MinHeapFreeRatio=20 -XX:MaxHeapFreeRatio=40
-        -XX:ActiveProcessorCount=2
-        -XX:+IgnoreUnrecognizedVMOptions --enable-native-access=ALL-UNNAMED
-        --sun-misc-unsafe-memory-access=allow
-        -Dspring.config.location=/etc/application-config/application.properties
-        -Dfile.encoding=UTF-8
       TZ: Europe/Oslo
     enabled: true
     toEnv: true
