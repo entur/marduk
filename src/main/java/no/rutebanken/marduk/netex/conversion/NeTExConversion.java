@@ -17,7 +17,7 @@ package no.rutebanken.marduk.netex.conversion;
 
 /**
  * A conversion between two NeTEx schema versions, implemented by an XSLT stylesheet bundled with marduk.
- * Implemented by the {@code Conversion} enums of {@link NeTExDowngrader} and {@link NeTExUpgrader}.
+ * Implemented by the {@code Conversion} enum of {@link NeTExUpgrader}.
  */
 public interface NeTExConversion {
 

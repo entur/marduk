@@ -91,7 +91,7 @@ class ChouetteExportNetexBlocksMardukRouteIntegrationTest extends MardukRouteBui
             @Override
             public <T> T evaluate(Exchange ex, Class<T> arg1) {
                 try {
-                    // the NeTEx blocks export produced by Chouette, stored as is and downgraded to NeTEx 1.15
+                    // the NeTEx blocks export produced by Chouette, stored as is
                     return (T) IOUtils.toByteArray(getClass()
                             .getResourceAsStream("/no/rutebanken/marduk/routes/file/beans/netex.zip"));
                 } catch (IOException e) {

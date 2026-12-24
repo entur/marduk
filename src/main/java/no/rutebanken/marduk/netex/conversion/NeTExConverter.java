@@ -35,7 +35,7 @@ import java.util.Map;
 
 /**
  * Converts a NeTEx document from one schema version to another by applying an XSLT stylesheet bundled with
- * marduk. {@link NeTExDowngrader} and {@link NeTExUpgrader} provide the supported conversions.
+ * marduk. {@link NeTExUpgrader} provides the supported conversions.
  * <p>
  * The stylesheet is compiled once per {@link NeTExConversion} and reused; a new {@link Transformer} is created
  * for every call to {@link #convert(Source, Result)}, so an instance can be shared between threads.
