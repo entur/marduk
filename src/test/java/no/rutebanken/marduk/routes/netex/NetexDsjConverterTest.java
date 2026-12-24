@@ -86,75 +86,33 @@ class NetexDsjConverterTest {
     }
 
     /**
-     * ZipInputStream reports no entry at all for content that is not a zip archive, so an unchecked conversion would
-     * silently produce an empty export.
+     * ZipInputStream reports no entry at all for content that is not a zip archive, so an unchecked upgrade would
+     * silently produce an empty dataset.
      */
     @Test
-    void convertZipRejectsContentThatIsNotAZipArchive() {
+    void upgradeZipRejectsContentThatIsNotAZipArchive() {
         File target = new File(tmpDir, "converted.zip");
-        assertThatThrownBy(() -> NetexDsjConverter.downgradeZip(
+        assertThatThrownBy(() -> NetexDsjConverter.upgradeZip(
                 new ByteArrayInputStream("not a zip archive".getBytes(StandardCharsets.UTF_8)), target, tmpDir, NO_SIZE_LIMIT))
                 .isInstanceOf(MardukException.class)
                 .hasMessageContaining("empty or is not a zip archive");
     }
 
     @Test
-    void convertZipRejectsAnEmptyArchive() throws IOException {
+    void upgradeZipRejectsAnEmptyArchive() throws IOException {
         File target = new File(tmpDir, "converted.zip");
         byte[] emptyArchive = zip(Map.of());
-        assertThatThrownBy(() -> NetexDsjConverter.downgradeZip(
+        assertThatThrownBy(() -> NetexDsjConverter.upgradeZip(
                 new ByteArrayInputStream(emptyArchive), target, tmpDir, NO_SIZE_LIMIT))
                 .isInstanceOf(MardukException.class)
                 .hasMessageContaining("empty or is not a zip archive");
     }
 
     @Test
-    void downgradeZipTransformsOnlyNetex116Documents() throws IOException {
-        Map<String, byte[]> source = mixedArchiveEntries();
-        File target = new File(tmpDir, "legacy.zip");
-
-        NetexDsjConverter.Report report = NetexDsjConverter.downgradeZip(new ByteArrayInputStream(zip(source)), target, tmpDir, NO_SIZE_LIMIT);
-
-        assertThat(report.entries()).isEqualTo(3);
-        assertThat(report.converted()).isEqualTo(1);
-        assertThat(report.copied()).isEqualTo(2);
-
-        Map<String, byte[]> result = unzip(Files.readAllBytes(target.toPath()));
-        assertThat(result.keySet()).containsExactly(NETEX_1_16_ENTRY, OLD_NETEX_ENTRY, README_ENTRY);
-        assertThat(result.get(OLD_NETEX_ENTRY)).isEqualTo(source.get(OLD_NETEX_ENTRY));
-        assertThat(result.get(README_ENTRY)).isEqualTo(source.get(README_ENTRY));
-        assertDowngraded(new String(result.get(NETEX_1_16_ENTRY), StandardCharsets.UTF_8));
-    }
-
-    @Test
-    void downgradeXmlRewritesDatedServiceJourneys() throws IOException {
+    void upgradeXmlRejectsDocumentsLargerThanTheLimit() {
         ByteArrayOutputStream target = new ByteArrayOutputStream();
 
-        NetexDsjConverter.Outcome outcome = NetexDsjConverter.downgradeXml(NETEX_1_16_FIXTURE.toFile(), target, NO_SIZE_LIMIT);
-
-        assertThat(outcome).isEqualTo(NetexDsjConverter.Outcome.CONVERTED);
-        assertDowngraded(target.toString(StandardCharsets.UTF_8));
-    }
-
-    @Test
-    void downgradeXmlCopiesOtherVersionsUnchanged() throws IOException {
-        byte[] source = Files.readAllBytes(NETEX_1_16_FIXTURE);
-        byte[] netex115 = new String(source, StandardCharsets.UTF_8).replace("version=\"1.16:", "version=\"1.15:").getBytes(StandardCharsets.UTF_8);
-        File netex115File = new File(tmpDir, "netex-1.15.xml");
-        Files.write(netex115File.toPath(), netex115);
-        ByteArrayOutputStream target = new ByteArrayOutputStream();
-
-        NetexDsjConverter.Outcome outcome = NetexDsjConverter.downgradeXml(netex115File, target, NO_SIZE_LIMIT);
-
-        assertThat(outcome).isEqualTo(NetexDsjConverter.Outcome.COPIED);
-        assertThat(target.toByteArray()).isEqualTo(netex115);
-    }
-
-    @Test
-    void downgradeXmlRejectsDocumentsLargerThanTheLimit() {
-        ByteArrayOutputStream target = new ByteArrayOutputStream();
-
-        assertThatThrownBy(() -> NetexDsjConverter.downgradeXml(NETEX_1_16_FIXTURE.toFile(), target, 10))
+        assertThatThrownBy(() -> NetexDsjConverter.upgradeXml(NETEX_1_15_FIXTURE.toFile(), target, 10))
                 .isInstanceOf(MardukException.class)
                 .hasMessageContaining("exceeds the maximum size");
         assertThat(target.size()).isZero();
@@ -174,7 +132,7 @@ class NetexDsjConverterTest {
     void upgradeXmlRewritesDatedServiceJourneys() throws IOException {
         ByteArrayOutputStream target = new ByteArrayOutputStream();
 
-        NetexDsjConverter.Outcome outcome = NetexDsjConverter.convertXml(NetexDsjConverter.Direction.UPGRADE, NETEX_1_15_FIXTURE.toFile(), target, NO_SIZE_LIMIT);
+        NetexDsjConverter.Outcome outcome = NetexDsjConverter.upgradeXml(NETEX_1_15_FIXTURE.toFile(), target, NO_SIZE_LIMIT);
 
         assertThat(outcome).isEqualTo(NetexDsjConverter.Outcome.CONVERTED);
         assertUpgraded(target.toString(StandardCharsets.UTF_8));
@@ -184,7 +142,7 @@ class NetexDsjConverterTest {
     void upgradeXmlCopiesNetex116Unchanged() throws IOException {
         ByteArrayOutputStream target = new ByteArrayOutputStream();
 
-        NetexDsjConverter.Outcome outcome = NetexDsjConverter.convertXml(NetexDsjConverter.Direction.UPGRADE, NETEX_1_16_FIXTURE.toFile(), target, NO_SIZE_LIMIT);
+        NetexDsjConverter.Outcome outcome = NetexDsjConverter.upgradeXml(NETEX_1_16_FIXTURE.toFile(), target, NO_SIZE_LIMIT);
 
         assertThat(outcome).isEqualTo(NetexDsjConverter.Outcome.COPIED);
         assertThat(target.toByteArray()).isEqualTo(Files.readAllBytes(NETEX_1_16_FIXTURE));
@@ -218,40 +176,23 @@ class NetexDsjConverterTest {
         File netex113File = fixtureDeclaring(NETEX_1_15_FIXTURE, "1.15:", "1.13:");
         ByteArrayOutputStream target = new ByteArrayOutputStream();
 
-        NetexDsjConverter.Outcome outcome = NetexDsjConverter.convertXml(NetexDsjConverter.Direction.UPGRADE, netex113File, target, NO_SIZE_LIMIT);
+        NetexDsjConverter.Outcome outcome = NetexDsjConverter.upgradeXml(netex113File, target, NO_SIZE_LIMIT);
 
         assertThat(outcome).isEqualTo(NetexDsjConverter.Outcome.CONVERTED);
         assertUpgraded(target.toString(StandardCharsets.UTF_8));
     }
 
     @Test
-    void downgradeXmlCopiesDocumentsDeclaringAVersionOlderThan116() throws IOException {
-        File netex113File = fixtureDeclaring(NETEX_1_15_FIXTURE, "1.15:", "1.13:");
-        ByteArrayOutputStream target = new ByteArrayOutputStream();
-
-        NetexDsjConverter.Outcome outcome = NetexDsjConverter.downgradeXml(netex113File, target, NO_SIZE_LIMIT);
-
-        assertThat(outcome).isEqualTo(NetexDsjConverter.Outcome.COPIED);
-        assertThat(target.toByteArray()).isEqualTo(Files.readAllBytes(netex113File.toPath()));
-    }
-
-    @Test
-    void theVersionsSelectedByEachConversion() {
-        assertThat(NetexDsjConverter.Direction.UPGRADE.convertsDocumentVersion("1.13:NO-NeTEx-networktimetable:1.3")).isTrue();
-        assertThat(NetexDsjConverter.Direction.UPGRADE.convertsDocumentVersion("1.07:NO-NeTEx-networktimetable:1.1")).isTrue();
-        assertThat(NetexDsjConverter.Direction.UPGRADE.convertsDocumentVersion("1.15:NO-NeTEx-networktimetable:1.5")).isTrue();
-        assertThat(NetexDsjConverter.Direction.UPGRADE.convertsDocumentVersion("1.16:NO-NeTEx-networktimetable:1.6")).isFalse();
-        assertThat(NetexDsjConverter.Direction.UPGRADE.convertsDocumentVersion("1.17")).isFalse();
-
-        assertThat(NetexDsjConverter.Direction.DOWNGRADE.convertsDocumentVersion("1.16:NO-NeTEx-networktimetable:1.6")).isTrue();
-        assertThat(NetexDsjConverter.Direction.DOWNGRADE.convertsDocumentVersion("1.17")).isTrue();
-        assertThat(NetexDsjConverter.Direction.DOWNGRADE.convertsDocumentVersion("1.15:NO-NeTEx-networktimetable:1.5")).isFalse();
-        assertThat(NetexDsjConverter.Direction.DOWNGRADE.convertsDocumentVersion("1.13:NO-NeTEx-networktimetable:1.3")).isFalse();
+    void theVersionsSelectedByTheUpgrade() {
+        assertThat(NetexDsjConverter.requiresUpgrade("1.13:NO-NeTEx-networktimetable:1.3")).isTrue();
+        assertThat(NetexDsjConverter.requiresUpgrade("1.07:NO-NeTEx-networktimetable:1.1")).isTrue();
+        assertThat(NetexDsjConverter.requiresUpgrade("1.15:NO-NeTEx-networktimetable:1.5")).isTrue();
+        assertThat(NetexDsjConverter.requiresUpgrade("1.16:NO-NeTEx-networktimetable:1.6")).isFalse();
+        assertThat(NetexDsjConverter.requiresUpgrade("1.17")).isFalse();
 
         // a version without a recognizable version number leaves the document untouched
-        assertThat(NetexDsjConverter.Direction.UPGRADE.convertsDocumentVersion("")).isFalse();
-        assertThat(NetexDsjConverter.Direction.UPGRADE.convertsDocumentVersion("any")).isFalse();
-        assertThat(NetexDsjConverter.Direction.DOWNGRADE.convertsDocumentVersion("any")).isFalse();
+        assertThat(NetexDsjConverter.requiresUpgrade("")).isFalse();
+        assertThat(NetexDsjConverter.requiresUpgrade("any")).isFalse();
     }
 
     private File fixtureDeclaring(Path fixture, String version, String otherVersion) throws IOException {
@@ -266,13 +207,5 @@ class NetexDsjConverterTest {
         assertThat(xml).contains("version=\"1.16:NO-NeTEx-networktimetable:1.6\"");
         assertThat(xml).contains("<replacedJourneys>");
         assertThat(xml).doesNotContain("<DatedServiceJourneyRef");
-    }
-
-    static void assertDowngraded(String xml) {
-        // the conversion also rewrites the Nordic profile version in the last segment
-        assertThat(xml).contains("version=\"1.15:NO-NeTEx-networktimetable:1.5\"");
-        assertThat(xml).doesNotContain("<replacedJourneys");
-        assertThat(xml).doesNotContain("<DatedVehicleJourneyRef");
-        assertThat(xml).contains("<DatedServiceJourneyRef ref=\"VYG:DatedServiceJourney:8916_KVG-DEG_23-10-19\" version=\"1\"/>");
     }
 }

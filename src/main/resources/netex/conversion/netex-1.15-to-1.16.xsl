@@ -23,8 +23,7 @@
     * DatedServiceJourneyRef does not exist any more in the schema;
     * OperatingDayRef and UicOperatingPeriod are no longer mutually exclusive.
 
-  This stylesheet applies those changes to a 1.15 document (the inverse of
-  netex-1.16-to-1.15.xsl) and rewrites the version attribute of the PublicationDelivery
+  This stylesheet applies those changes to a 1.15 document and rewrites the version attribute of the PublicationDelivery
   element. Documents declaring an even older version of NeTEx and of the Nordic profile are
   upgraded in the same way. Everything else is copied unchanged.
 

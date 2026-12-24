@@ -34,7 +34,6 @@ import static no.rutebanken.marduk.netex.conversion.ConversionTestSupport.valida
 class NeTExUpgraderTest {
 
     private static final Path FIXTURE_1_15 = Paths.get("src/test/resources/no/rutebanken/marduk/netex/conversion/netex-1.15-dated-service-journey.xml");
-    private static final Path FIXTURE_1_16 = Paths.get("src/test/resources/no/rutebanken/marduk/netex/conversion/netex-1.16-dated-service-journey.xml");
     private static final Path STYLESHEET = Paths.get("src/main/resources/netex/conversion/netex-1.15-to-1.16.xsl");
     private static final String REPLACING_DSJ = "VYG:DatedServiceJourney:96_KMB-NK_23-12-09";
     private static final String FIRST_REPLACED_DSJ = "VYG:DatedServiceJourney:8916_KVG-DEG_23-10-19";
@@ -220,23 +219,6 @@ class NeTExUpgraderTest {
         assertThat(parse(upgrade(dateTimeExamples)).isEqualNode(parse(expected))).isTrue();
     }
 
-    /**
-     * The upgrader is the inverse of the downgrader: converting back and forth gives the original document.
-     */
-    @Test
-    void upgradeIsInverseOfDowngrade() throws Exception {
-        String original115 = readFixture();
-        assertThat(parse(downgrade(upgrade(original115))).isEqualNode(parse(original115))).isTrue();
-
-        // the 1.16 fixture also carries a UicOperatingPeriod next to the OperatingDayRef, which the downgrader must drop
-        String original116 = read(FIXTURE_1_16);
-        String roundTripped116 = upgrade(downgrade(original116));
-        validate(NeTExValidator.NetexVersion.v1_16, roundTripped116);
-        String expected116 = original116.replaceAll("(?s)\\s*<UicOperatingPeriod.*?</UicOperatingPeriod>", "");
-        assertThat(expected116).isNotEqualTo(original116);
-        assertThat(parse(roundTripped116).isEqualNode(parse(expected116))).isTrue();
-    }
-
     @Test
     void upgraderIsCachedPerConversion() throws Exception {
         assertThat(NeTExUpgrader.getNeTExUpgrader()).isSameAs(NeTExUpgrader.getNeTExUpgrader(Conversion.V1_15_TO_V1_16));
@@ -263,12 +245,6 @@ class NeTExUpgraderTest {
     private static String upgrade(String xml) throws Exception {
         StringWriter writer = new StringWriter();
         NeTExUpgrader.getNeTExUpgrader().upgrade(new StreamSource(new StringReader(xml)), new StreamResult(writer));
-        return writer.toString();
-    }
-
-    private static String downgrade(String xml) throws Exception {
-        StringWriter writer = new StringWriter();
-        NeTExDowngrader.getNeTExDowngrader().downgrade(new StreamSource(new StringReader(xml)), new StreamResult(writer));
         return writer.toString();
     }
 }

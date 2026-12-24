@@ -33,13 +33,13 @@ import static no.rutebanken.marduk.Constants.*;
  * Upgrade the pre-1.16 NeTEx files of a dataset to NeTEx 1.16 once the import pipeline works with NeTEx 1.16.
  * <p>
  * Only the datasets of the codespaces whose DatedServiceJourneys carry replacement information
- * (see {@link NetexDsjExportConfig#hasDsjReplacements(String)}) are concerned: the other datasets are accepted as is.
+ * (see {@link NetexDsjUpgradeConfig#hasDsjReplacements(String)}) are concerned: the other datasets are accepted as is.
  * The upgraded dataset replaces the stored file in the internal bucket, so that the rest of the pipeline
  * (pre-validation, import, export) works on a NeTEx 1.16 dataset.
  * <p>
  * Since the upgrade overwrites the stored file, the dataset as it was uploaded is first copied next to it, under the
  * same name postfixed by {@code -original-v115} ({@code netex.zip} -> {@code netex-original-v115.zip}, see
- * {@link NetexDsjExportConfig#originalV115BackupPath(String)}), so that the bytes the provider submitted remain
+ * {@link NetexDsjUpgradeConfig#originalV115BackupPath(String)}), so that the bytes the provider submitted remain
  * available while the transition lasts. The copy is taken only when the upgrade actually converted a file: a dataset
  * that is already NeTEx 1.16 is left alone and leaves no copy. It is a regular file of the provider's folder, listed
  * and downloadable through the timetable API like the dataset itself, and a later upload replaces it, so that it
@@ -59,10 +59,10 @@ public class NetexDsjUpgradeRouteBuilder extends BaseRouteBuilder {
     private static final String PROP_DSJ_UPGRADED = "RutebankenDsjUpgraded";
     private static final String UPGRADED_FILE_NAME = "upgraded.zip";
 
-    private final NetexDsjExportConfig netexDsjExportConfig;
+    private final NetexDsjUpgradeConfig netexDsjUpgradeConfig;
 
-    public NetexDsjUpgradeRouteBuilder(NetexDsjExportConfig netexDsjExportConfig) {
-        this.netexDsjExportConfig = netexDsjExportConfig;
+    public NetexDsjUpgradeRouteBuilder(NetexDsjUpgradeConfig netexDsjUpgradeConfig) {
+        this.netexDsjUpgradeConfig = netexDsjUpgradeConfig;
     }
 
     @Override
@@ -80,7 +80,7 @@ public class NetexDsjUpgradeRouteBuilder extends BaseRouteBuilder {
 
         from("direct:upgradeNetexDataset")
                 .log(LoggingLevel.INFO, getClass().getName(), correlation() + "Checking ${header." + FILE_HANDLE + "} for NeTEx files to upgrade to NeTEx 1.16")
-                .setProperty(PROP_DSJ_UPGRADE_FOLDER, simple(netexDsjExportConfig.getDownloadDirectory() + "/upgrade_${header." + CORRELATION_ID + "}_${date:now:yyyyMMddHHmmssSSS}"))
+                .setProperty(PROP_DSJ_UPGRADE_FOLDER, simple(netexDsjUpgradeConfig.getDownloadDirectory() + "/upgrade_${header." + CORRELATION_ID + "}_${date:now:yyyyMMddHHmmssSSS}"))
                 .doTry()
                     .to("direct:getInternalBlob")
                     .process(this::upgradeDataset)
@@ -105,7 +105,7 @@ public class NetexDsjUpgradeRouteBuilder extends BaseRouteBuilder {
         // is left untouched. Runs in the doTry() of the calling route, so a failed copy fails the upgrade before the
         // original is overwritten.
         from("direct:backupOriginalNetexDataset")
-                .setHeader(TARGET_FILE_HANDLE).method(netexDsjExportConfig, "originalV115BackupPath")
+                .setHeader(TARGET_FILE_HANDLE).method(netexDsjUpgradeConfig, "originalV115BackupPath")
                 .log(LoggingLevel.INFO, getClass().getName(), correlation() + "Keeping ${header." + FILE_HANDLE + "} as uploaded in ${header." + TARGET_FILE_HANDLE + "} before upgrading it to NeTEx 1.16")
                 .to("direct:copyInternalBlobInBucket")
                 .removeHeader(TARGET_FILE_HANDLE)
@@ -113,9 +113,9 @@ public class NetexDsjUpgradeRouteBuilder extends BaseRouteBuilder {
     }
 
     private boolean requiresUpgradeCheck(Exchange e) {
-        return netexDsjExportConfig.isUpgradeEnabled()
+        return netexDsjUpgradeConfig.isUpgradeEnabled()
                 && isNetexOrUnclassified(e)
-                && netexDsjExportConfig.hasDsjReplacements(referentialFor(e));
+                && netexDsjUpgradeConfig.hasDsjReplacements(referentialFor(e));
     }
 
     /**
@@ -155,7 +155,7 @@ public class NetexDsjUpgradeRouteBuilder extends BaseRouteBuilder {
             throw new MardukException("Failed to create the working directory " + folder);
         }
         File upgradedDataset = new File(folder, UPGRADED_FILE_NAME);
-        NetexDsjConverter.Report report = NetexDsjConverter.upgradeZip(dataset, upgradedDataset, folder, netexDsjExportConfig.getMaxXsltFileSizeBytes());
+        NetexDsjConverter.Report report = NetexDsjConverter.upgradeZip(dataset, upgradedDataset, folder, netexDsjUpgradeConfig.getMaxXsltFileSizeBytes());
         if (report.converted() > 0) {
             log.info("Upgraded {} of {} files of {} to NeTEx 1.16", report.converted(), report.entries(), e.getIn().getHeader(FILE_HANDLE));
             e.setProperty(PROP_DSJ_UPGRADED, true);
