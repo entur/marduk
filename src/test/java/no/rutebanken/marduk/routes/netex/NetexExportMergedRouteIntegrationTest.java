@@ -21,6 +21,7 @@ import no.rutebanken.marduk.exceptions.MardukException;
 import no.rutebanken.marduk.TestConstants;
 import no.rutebanken.marduk.routes.status.JobEvent;
 import org.apache.camel.EndpointInject;
+import org.apache.camel.Exchange;
 import org.apache.camel.Produce;
 import org.apache.camel.ProducerTemplate;
 import org.apache.camel.builder.AdviceWith;
@@ -142,6 +143,35 @@ class NetexExportMergedRouteIntegrationTest extends MardukRouteBuilderIntegratio
         Map<String, byte[]> merged = unzip(readBlob(BLOBSTORE_PATH_OUTBOUND + netexExportMergedFilePath));
         assertThat(merged.keySet()).contains("_stops.xml").containsAll(providerEntries.keySet());
         assertThat(merged.get(NETEX_1_16_ENTRY)).isEqualTo(providerEntries.get(NETEX_1_16_ENTRY));
+    }
+
+    /**
+     * The OTP graph build calls this route and then waits for the build in the same exchange: the downloaded
+     * archives must not stay referenced by the exchange once the aggregated export is uploaded.
+     */
+    @Test
+    void testExportMergedNetexReleasesTheDownloadedArchives() throws Exception {
+        AdviceWith.adviceWith(context, "otp2-netex-export-merged-route", a -> a.weaveByToUri("direct:updateStatus").replace().to("mock:updateStatus"));
+        AdviceWith.adviceWith(context, "otp2-netex-export-merged-report-ok", a -> a.weaveByToUri("direct:updateStatus").replace().to("mock:updateStatus"));
+
+        when(providerRepository.getProviders()).thenReturn(List.of(provider(TestConstants.CHOUETTE_REFERENTIAL_RB_RUT, TestConstants.PROVIDER_ID_RB_RUT, null)));
+
+        mardukInMemoryBlobStoreRepository.uploadBlob(stopPlaceExportBlobPath, new FileInputStream("src/test/resources/no/rutebanken/marduk/routes/netex/stops.zip"));
+        mardukInMemoryBlobStoreRepository.uploadBlob(RB_RUT_EXPORT_PATH, new ByteArrayInputStream(zip(mixedArchiveEntries())));
+
+        context.start();
+        Exchange exchange = startRoute.send(e -> { });
+
+        assertThat(exchange.getException()).isNull();
+        assertThat(mardukInMemoryBlobStoreRepository.getBlob(BLOBSTORE_PATH_OUTBOUND + netexExportMergedFilePath)).as("Expected merged netex file to have been uploaded").isNotNull();
+        assertThat(exchange.getProperties().values())
+                .as("No downloaded archive must stay in the exchange properties")
+                .noneMatch(NetexExportMergedRouteIntegrationTest::holdsAnArchive);
+    }
+
+    private static boolean holdsAnArchive(Object property) {
+        return property instanceof byte[]
+                || (property instanceof Map<?, ?> map && map.values().stream().anyMatch(byte[].class::isInstance));
     }
 
     private byte[] readBlob(String path) throws java.io.IOException {

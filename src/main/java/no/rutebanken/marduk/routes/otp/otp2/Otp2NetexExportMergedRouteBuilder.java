@@ -118,6 +118,8 @@ public class Otp2NetexExportMergedRouteBuilder extends BaseRouteBuilder {
                 .end()
                 .log(LoggingLevel.INFO, getClass().getName(), correlation() + "Completed export of merged Netex file for Norway for OTP2")
                 .doFinally()
+                // the OTP graph build runs next in the same exchange and lasts much longer than this export
+                .process(this::releaseArchives)
                 .to("direct:cleanUpLocalDirectory")
                 .end()
                 .routeId("otp2-netex-export-merged-route");
@@ -201,6 +203,12 @@ public class Otp2NetexExportMergedRouteBuilder extends BaseRouteBuilder {
         e.setProperty(PROP_PROVIDER_EXPORT_FILES, getPublishedProviders().stream()
                 .map(p -> p.getChouetteInfo().getReferential() + "-" + CURRENT_AGGREGATED_NETEX_FILENAME)
                 .toList());
+    }
+
+    private void releaseArchives(Exchange e) {
+        e.removeProperty(PROP_PROVIDER_ARCHIVES);
+        e.removeProperty(PROP_STOPS_ARCHIVE);
+        e.removeProperty(PROP_FARE_ZONES_ARCHIVE);
     }
 
     @SuppressWarnings("unchecked")
