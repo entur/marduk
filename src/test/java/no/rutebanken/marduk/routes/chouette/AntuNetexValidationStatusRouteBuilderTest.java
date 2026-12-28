@@ -148,7 +148,6 @@ class AntuNetexValidationStatusRouteBuilderTest extends MardukRouteBuilderIntegr
         assertEquals(JobEvent.JobDomain.TIMETABLE, jobEvent.getDomain());
         assertEquals(JobEvent.TimetableAction.EXPORT_NETEX_BLOCKS_POSTVALIDATION.name(), jobEvent.getAction());
         assertEquals(JobEvent.State.OK, jobEvent.getState());
-        // the filtered block is skipped, so the DSJ distribution never defaults the username to the system
         assertNull(jobEvent.getUsername());
     }
 

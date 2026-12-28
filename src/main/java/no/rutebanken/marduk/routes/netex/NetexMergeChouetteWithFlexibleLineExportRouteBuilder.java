@@ -33,6 +33,7 @@ import java.io.InputStream;
 
 import static no.rutebanken.marduk.Constants.BLOBSTORE_PATH_CHOUETTE;
 import static no.rutebanken.marduk.Constants.BLOBSTORE_PATH_OUTBOUND;
+import static no.rutebanken.marduk.Constants.CURRENT_AGGREGATED_NETEX_FILENAME;
 import static no.rutebanken.marduk.Constants.CHOUETTE_REFERENTIAL;
 import static no.rutebanken.marduk.Constants.CORRELATION_ID;
 import static no.rutebanken.marduk.Constants.FILE_HANDLE;
@@ -61,16 +62,13 @@ public class NetexMergeChouetteWithFlexibleLineExportRouteBuilder extends BaseRo
 
     private final ExperimentalImportHelpers experimentalImportHelpers;
     private final SetProviderIdBeforeFlexMergeProcessor setProviderIdBeforeFlexMergeProcessor;
-    private final NetexDsjExportConfig netexDsjExportConfig;
 
     public NetexMergeChouetteWithFlexibleLineExportRouteBuilder(
             ExperimentalImportHelpers experimentalImportHelpers,
-            SetProviderIdBeforeFlexMergeProcessor setProviderIdBeforeFlexMergeProcessor,
-            NetexDsjExportConfig netexDsjExportConfig
+            SetProviderIdBeforeFlexMergeProcessor setProviderIdBeforeFlexMergeProcessor
     ) {
         this.experimentalImportHelpers = experimentalImportHelpers;
         this.setProviderIdBeforeFlexMergeProcessor = setProviderIdBeforeFlexMergeProcessor;
-        this.netexDsjExportConfig = netexDsjExportConfig;
     }
 
     @Value("${netex.export.download.directory:files/netex/merged}")
@@ -125,9 +123,7 @@ public class NetexMergeChouetteWithFlexibleLineExportRouteBuilder extends BaseRo
                         ZipFileUtils.zipFilesInFolder(
                                 experimentalImportHelpers.flexibleDataWorkingDirectory(e),
                                 experimentalImportHelpers.directoryForMergedNetex(e) + "/merged.zip")))
-                // when the dual DatedServiceJourney export is enabled, the export is stored in the "new" folder and
-                // distributed to the other folders by direct:publishMergedDataset
-                .setHeader(FILE_HANDLE).method(netexDsjExportConfig, "publicationTargetPath")
+                .setHeader(FILE_HANDLE, simple(BLOBSTORE_PATH_OUTBOUND + "netex/" + "${header." + CHOUETTE_REFERENTIAL + "}-" + CURRENT_AGGREGATED_NETEX_FILENAME))
                 .to("direct:uploadBlob")
                 .routeId("netex-upload-merged-netex-to-outbound-bucket");
 

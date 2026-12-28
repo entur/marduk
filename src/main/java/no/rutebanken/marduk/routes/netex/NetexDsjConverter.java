@@ -17,8 +17,6 @@
 package no.rutebanken.marduk.routes.netex;
 
 import no.rutebanken.marduk.exceptions.MardukException;
-import no.rutebanken.marduk.netex.conversion.NeTExConverter;
-import no.rutebanken.marduk.netex.conversion.NeTExDowngrader;
 import no.rutebanken.marduk.netex.conversion.NeTExUpgrader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -29,7 +27,6 @@ import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamConstants;
 import javax.xml.stream.XMLStreamException;
 import javax.xml.stream.XMLStreamReader;
-import javax.xml.transform.TransformerConfigurationException;
 import javax.xml.transform.TransformerException;
 import javax.xml.transform.stream.StreamResult;
 import javax.xml.transform.stream.StreamSource;
@@ -53,12 +50,14 @@ import java.util.zip.ZipOutputStream;
 import static no.rutebanken.marduk.routes.file.beans.FileClassifierPredicates.NETEX_PUBLICATION_DELIVERY_QNAME;
 
 /**
- * Convert NeTEx documents between NeTEx 1.15 and NeTEx 1.16 (DatedServiceJourney structure) with the
- * {@link NeTExDowngrader} and {@link NeTExUpgrader}.
+ * Upgrade NeTEx documents to NeTEx 1.16 (DatedServiceJourney structure) with the {@link NeTExUpgrader}.
  * <p>
- * Only documents whose {@code PublicationDelivery/@version} starts with the source version of the conversion are
- * transformed; every other file is copied byte for byte. The XSLT processor loads the whole document in memory,
- * so transformations are serialized JVM-wide and refused above a configurable size.
+ * DatedServiceJourney is the same element in 1.15 and in the versions before it, so a dataset still produced against
+ * an older version of the profile (GOA declares 1.13) is upgraded the same way.
+ * <p>
+ * Only documents whose {@code PublicationDelivery/@version} declares a version older than 1.16 are
+ * transformed; every other file is copied byte for byte. The XSLT processor loads the whole document in memory, so
+ * transformations are serialized JVM-wide and refused above a configurable size.
  */
 public final class NetexDsjConverter {
 
@@ -72,82 +71,20 @@ public final class NetexDsjConverter {
     private static final Semaphore XSLT_PERMIT = new Semaphore(1);
 
     /**
-     * The supported conversions.
+     * NeTEx version written by the upgrade in the first component of {@code PublicationDelivery/@version}.
      */
-    public enum Direction {
-        /**
-         * NeTEx 1.16 (or later) to NeTEx 1.15.
-         */
-        DOWNGRADE("1.15") {
-            @Override
-            boolean convertsVersionKey(int declaredKey, int targetKey) {
-                return declaredKey > targetKey;
-            }
-
-            @Override
-            NeTExConverter converter() throws IOException, TransformerConfigurationException {
-                return NeTExDowngrader.getNeTExDowngrader();
-            }
-        },
-        /**
-         * NeTEx 1.15 (or earlier) to NeTEx 1.16. DatedServiceJourney is the same element in 1.15 and in the versions
-         * before it, so a dataset still produced against an older version of the profile (GOA declares 1.13)
-         * is upgraded the same way.
-         */
-        UPGRADE("1.16") {
-            @Override
-            boolean convertsVersionKey(int declaredKey, int targetKey) {
-                return declaredKey < targetKey;
-            }
-
-            @Override
-            NeTExConverter converter() throws IOException, TransformerConfigurationException {
-                return NeTExUpgrader.getNeTExUpgrader();
-            }
-        };
-
-        private final String targetVersion;
-
-        Direction(String targetVersion) {
-            this.targetVersion = targetVersion;
-        }
-
-        /**
-         * NeTEx version written by this conversion in the first component of {@code PublicationDelivery/@version}.
-         */
-        public String getTargetVersion() {
-            return targetVersion;
-        }
-
-        /**
-         * Whether a document declaring the given {@code PublicationDelivery/@version} is transformed by this
-         * conversion, that is whether the NeTEx version it declares is on the source side of the target version.
-         * A version without a recognizable version number is left as is. This mirrors the condition under which the
-         * stylesheets rewrite the version attribute, so that the documents selected here are exactly the ones they
-         * would change.
-         */
-        public boolean convertsDocumentVersion(String documentVersion) {
-            OptionalInt declaredKey = netexVersionKey(documentVersion);
-            OptionalInt targetKey = netexVersionKey(targetVersion);
-            return declaredKey.isPresent() && targetKey.isPresent()
-                    && convertsVersionKey(declaredKey.getAsInt(), targetKey.getAsInt());
-        }
-
-        abstract boolean convertsVersionKey(int declaredKey, int targetKey);
-
-        abstract NeTExConverter converter() throws IOException, TransformerConfigurationException;
-    }
+    private static final int TARGET_VERSION_KEY = netexVersionKey("1.16").orElseThrow();
 
     /**
      * What happened to a file.
      */
     public enum Outcome {
         /**
-         * The file was not a NeTEx document on the source side of the conversion and was copied unchanged.
+         * The file was not a NeTEx document older than 1.16 and was copied unchanged.
          */
         COPIED,
         /**
-         * The file was a NeTEx document on the source side of the conversion and was converted.
+         * The file was a NeTEx document older than 1.16 and was upgraded.
          */
         CONVERTED
     }
@@ -168,36 +105,17 @@ public final class NetexDsjConverter {
     }
 
     /**
-     * Downgrade every NeTEx 1.16 (or later) document of a zip archive to NeTEx 1.15.
-     *
-     * @see #convertZip(Direction, InputStream, File, File, long)
-     */
-    public static Report downgradeZip(InputStream sourceZip, File targetZip, File tmpDir, long maxXsltInputBytes) throws IOException {
-        return convertZip(Direction.DOWNGRADE, sourceZip, targetZip, tmpDir, maxXsltInputBytes);
-    }
-
-    /**
-     * Upgrade every NeTEx 1.15 (or earlier) document of a zip archive to NeTEx 1.16.
-     *
-     * @see #convertZip(Direction, InputStream, File, File, long)
-     */
-    public static Report upgradeZip(InputStream sourceZip, File targetZip, File tmpDir, long maxXsltInputBytes) throws IOException {
-        return convertZip(Direction.UPGRADE, sourceZip, targetZip, tmpDir, maxXsltInputBytes);
-    }
-
-    /**
-     * Convert every NeTEx document on the source side of the conversion in a zip archive.
+     * Upgrade every NeTEx document older than 1.16 in a zip archive.
      * The archive is processed entry by entry, so the memory footprint is bounded by the largest XML file, not by
      * the size of the archive. Entry names and order are preserved.
      *
-     * @param direction         the conversion to apply.
      * @param sourceZip         the source archive, consumed and closed.
      * @param targetZip         the archive to create.
      * @param tmpDir            an existing directory where each XML entry is temporarily spooled before processing.
      * @param maxXsltInputBytes largest document accepted for transformation.
      * @throws MardukException if the source is not a zip archive or holds no entry.
      */
-    public static Report convertZip(Direction direction, InputStream sourceZip, File targetZip, File tmpDir, long maxXsltInputBytes) throws IOException {
+    public static Report upgradeZip(InputStream sourceZip, File targetZip, File tmpDir, long maxXsltInputBytes) throws IOException {
         int entries = 0;
         int converted = 0;
         try (ZipInputStream in = new ZipInputStream(sourceZip);
@@ -207,7 +125,7 @@ public final class NetexDsjConverter {
                 out.putNextEntry(new ZipEntry(entry.getName()));
                 if (!entry.isDirectory()) {
                     if (isXmlFile(entry.getName())) {
-                        if (convertXmlEntry(direction, in, out, tmpDir, maxXsltInputBytes) == Outcome.CONVERTED) {
+                        if (upgradeXmlEntry(in, out, tmpDir, maxXsltInputBytes) == Outcome.CONVERTED) {
                             converted++;
                         }
                     } else {
@@ -220,55 +138,45 @@ public final class NetexDsjConverter {
         }
         if (entries == 0) {
             // ZipInputStream reports no entry at all for a file that is not a zip archive or whose content was
-            // truncated before the first entry: converting it would produce an empty archive silently.
-            throw new MardukException("Cannot convert (" + direction + ") the archive: it is empty or is not a zip archive");
+            // truncated before the first entry: upgrading it would produce an empty archive silently.
+            throw new MardukException("Cannot upgrade the archive: it is empty or is not a zip archive");
         }
         return new Report(entries, converted);
     }
 
-    private static Outcome convertXmlEntry(Direction direction, ZipInputStream in, ZipOutputStream out, File tmpDir, long maxXsltInputBytes) throws IOException {
+    private static Outcome upgradeXmlEntry(ZipInputStream in, ZipOutputStream out, File tmpDir, long maxXsltInputBytes) throws IOException {
         Path tmpFile = Files.createTempFile(tmpDir.toPath(), "netex-dsj-", ".xml");
         try {
             Files.copy(in, tmpFile, StandardCopyOption.REPLACE_EXISTING);
-            return convertXml(direction, tmpFile.toFile(), out, maxXsltInputBytes);
+            return upgradeXml(tmpFile.toFile(), out, maxXsltInputBytes);
         } finally {
             Files.deleteIfExists(tmpFile);
         }
     }
 
     /**
-     * Downgrade a single XML file if it is a NeTEx 1.16 (or later) document, otherwise copy it unchanged.
+     * Upgrade a single XML file if it is a NeTEx document older than 1.16, otherwise copy it unchanged.
      *
-     * @see #convertXml(Direction, File, OutputStream, long)
-     */
-    public static Outcome downgradeXml(File source, OutputStream target, long maxXsltInputBytes) throws IOException {
-        return convertXml(Direction.DOWNGRADE, source, target, maxXsltInputBytes);
-    }
-
-    /**
-     * Convert a single XML file if it is a NeTEx document on the source side of the conversion, otherwise copy it unchanged.
-     *
-     * @param direction         the conversion to apply.
      * @param source            the XML file.
      * @param target            where the result is written. The stream is not closed.
      * @param maxXsltInputBytes largest document accepted for transformation.
      */
-    public static Outcome convertXml(Direction direction, File source, OutputStream target, long maxXsltInputBytes) throws IOException {
+    public static Outcome upgradeXml(File source, OutputStream target, long maxXsltInputBytes) throws IOException {
         Optional<String> version = readPublicationDeliveryVersion(source);
-        if (version.isEmpty() || !direction.convertsDocumentVersion(version.get())) {
+        if (version.isEmpty() || !requiresUpgrade(version.get())) {
             Files.copy(source.toPath(), target);
             return Outcome.COPIED;
         }
         if (source.length() > maxXsltInputBytes) {
-            throw new MardukException("Cannot convert NeTEx document of size " + source.length()
+            throw new MardukException("Cannot upgrade NeTEx document of size " + source.length()
                     + " bytes: it exceeds the maximum size " + maxXsltInputBytes + " bytes supported by the in-memory XSLT transformation");
         }
-        LOGGER.debug("Converting ({}) NeTEx document with version {} ({} bytes)", direction, version.get(), source.length());
+        LOGGER.debug("Upgrading NeTEx document with version {} ({} bytes)", version.get(), source.length());
         acquireXsltPermit();
         try {
-            direction.converter().convert(new StreamSource(source), new StreamResult(StreamUtils.nonClosing(target)));
+            NeTExUpgrader.getNeTExUpgrader().upgrade(new StreamSource(source), new StreamResult(StreamUtils.nonClosing(target)));
         } catch (TransformerException e) {
-            throw new MardukException("Failed to convert (" + direction + ") NeTEx document with version " + version.get(), e);
+            throw new MardukException("Failed to upgrade NeTEx document with version " + version.get(), e);
         } finally {
             XSLT_PERMIT.release();
         }
@@ -276,11 +184,22 @@ public final class NetexDsjConverter {
     }
 
     /**
+     * Whether a document declaring the given {@code PublicationDelivery/@version} is upgraded, that is whether it
+     * declares a NeTEx version older than 1.16. A version without a recognizable version number is left as is. This
+     * mirrors the condition under which the stylesheet rewrites the version attribute, so that the documents
+     * selected here are exactly the ones it would change.
+     */
+    static boolean requiresUpgrade(String documentVersion) {
+        OptionalInt declaredKey = netexVersionKey(documentVersion);
+        return declaredKey.isPresent() && declaredKey.getAsInt() < TARGET_VERSION_KEY;
+    }
+
+    /**
      * Ordering key of the NeTEx version declared by a {@code PublicationDelivery/@version} attribute
      * ({@code "1.13:NO-NeTEx-networktimetable:1.3"}, {@code "1.16"}), so that it can be compared with the target
-     * version of a conversion. The key is {@code major * 1000 + minor}; non-digit characters are ignored and anything
+     * version of the upgrade. The key is {@code major * 1000 + minor}; non-digit characters are ignored and anything
      * after the minor number is dropped. Empty when the attribute has no recognizable version number, in which case
-     * the document is left as is. Mirrors the {@code netexVersionKey} template of the stylesheets.
+     * the document is left as is. Mirrors the {@code netexVersionKey} template of the stylesheet.
      */
     static OptionalInt netexVersionKey(String documentVersion) {
         String versionNumber = documentVersion.split(":", 2)[0];

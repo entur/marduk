@@ -43,7 +43,7 @@ Two pipelines coexist until the last provider is migrated (target: early 2027).
 | Validation of the filtered dataset | `direct:triggerAntuPostValidation` | stage `VALIDATION_STAGE_EXPORT_NETEX_POSTVALIDATION` |
 | Merge with flexible lines | `NetexMergeChouetteWithFlexibleLineExportRouteBuilder` | `ChouetteMergeWithFlexibleLinesQueue` |
 | Validation of the merged dataset | `direct:antuMergedNetexPostValidation` | stage `VALIDATION_STAGE_EXPORT_MERGED_POSTVALIDATION`, profile `TimetableFlexibleTransportMerging` |
-| Publication and follow-ups | `PublishMergedNetexRouteBuilder` | `PublishMergedNetexQueue` → DSJ distribution, `Otp2GraphBuildQueue`, Damu, notification |
+| Publication and follow-ups | `PublishMergedNetexRouteBuilder` | `PublishMergedNetexQueue` → `Otp2GraphBuildQueue`, Damu, notification |
 | Blocks export | `ExportNetexBlocksQueueRouteBuilder` | `ExportNetexBlocksQueue`, profile `IncludeBlocksAndRestrictedJourneysFilter` |
 | Nightly revalidation | `ChouetteValidationRouteBuilder` (`antu-nightly-prevalidation-quartz`) | stage `VALIDATION_STAGE_NIGHTLY_VALIDATION` |
 
@@ -89,8 +89,8 @@ and netex-validator-java.
 
 ## Other areas
 
-- `routes/netex/NetexDsj*`: dual `DatedServiceJourney` export (NeTEx 1.15 / 1.16 structure) and upgrade of 1.15
-  deliveries. To be phased out.
+- `routes/netex/NetexDsj*`: upgrade of uploaded NeTEx 1.15 deliveries to the 1.16 `DatedServiceJourney` structure, for the
+  codespaces listed in `netex.dsj.codespaces`.
 - `routes/flexlines/`: flexible transport datasets from Uttu or uploaded by the provider.
 - `routes/otp/otp2/`: OTP2 graph builds (Kubernetes jobs), base and candidate graphs.
 - `routes/osm/`: nightly check of the OSM extract checksum; the graph builder downloads the data itself.

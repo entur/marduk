@@ -26,7 +26,6 @@ import org.apache.camel.builder.AdviceWith;
 import org.apache.camel.component.mock.MockEndpoint;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.test.context.TestPropertySource;
 
@@ -48,7 +47,6 @@ import static org.mockito.Mockito.when;
 class NetexExportMergedWithFareZonesRouteIntegrationTest extends MardukRouteBuilderIntegrationTestBase {
 
     static final String FARE_ZONE_EXPORT_BLOB_PATH = "farezones/Current_latest.zip";
-    private static final String MERGED_FILE_NAME = "rb_norway-aggregated-netex.zip";
     private static final byte[] FARE_ZONES_XML = "<PublicationDelivery/>".getBytes(StandardCharsets.UTF_8);
 
     @Produce("direct:otp2ExportMergedNetex")
@@ -63,9 +61,6 @@ class NetexExportMergedWithFareZonesRouteIntegrationTest extends MardukRouteBuil
     @EndpointInject("mock:updateStatus")
     protected MockEndpoint updateStatus;
 
-    @Autowired
-    private NetexDsjExportConfig netexDsjExportConfig;
-
     @BeforeEach
     void setUpProviderAndStops() throws Exception {
         AdviceWith.adviceWith(context, "otp2-netex-export-merged-route", a -> a.weaveByToUri("direct:updateStatus").replace().to("mock:updateStatus"));
@@ -75,9 +70,7 @@ class NetexExportMergedWithFareZonesRouteIntegrationTest extends MardukRouteBuil
         when(providerRepository.getProviders()).thenReturn(List.of(provider(TestConstants.CHOUETTE_REFERENTIAL_RB_RUT, TestConstants.PROVIDER_ID_RB_RUT, null)));
 
         mardukInMemoryBlobStoreRepository.uploadBlob(stopPlaceExportBlobPath, new FileInputStream("src/test/resources/no/rutebanken/marduk/routes/netex/stops.zip"));
-        byte[] providerExport = zip(mixedArchiveEntries());
-        mardukInMemoryBlobStoreRepository.uploadBlob(netexDsjExportConfig.newExportPath(TestConstants.CHOUETTE_REFERENTIAL_RB_RUT), new ByteArrayInputStream(providerExport));
-        mardukInMemoryBlobStoreRepository.uploadBlob(netexDsjExportConfig.legacyExportPath(TestConstants.CHOUETTE_REFERENTIAL_RB_RUT), new ByteArrayInputStream(providerExport));
+        mardukInMemoryBlobStoreRepository.uploadBlob(BLOBSTORE_PATH_OUTBOUND + "netex/rb_rut-aggregated-netex.zip", new ByteArrayInputStream(zip(mixedArchiveEntries())));
     }
 
     @Test
@@ -89,14 +82,9 @@ class NetexExportMergedWithFareZonesRouteIntegrationTest extends MardukRouteBuil
         startRoute.requestBody(null);
         updateStatus.assertIsSatisfied();
 
-        Map<String, byte[]> newMerged = unzip(readBlob(netexDsjExportConfig.variantPath(NetexDsjExportConfig.Variant.NEW, MERGED_FILE_NAME)));
-        Map<String, byte[]> legacyMerged = unzip(readBlob(netexDsjExportConfig.variantPath(NetexDsjExportConfig.Variant.LEGACY, MERGED_FILE_NAME)));
-        Map<String, byte[]> defaultMerged = unzip(readBlob(BLOBSTORE_PATH_OUTBOUND + netexExportMergedFilePath));
-
-        for (Map<String, byte[]> merged : List.of(newMerged, legacyMerged, defaultMerged)) {
-            assertThat(merged.keySet()).contains("_stops.xml", "_farezones.xml").doesNotContain("all-farezones.xml");
-            assertThat(merged.get("_farezones.xml")).isEqualTo(FARE_ZONES_XML);
-        }
+        Map<String, byte[]> merged = unzip(readBlob(BLOBSTORE_PATH_OUTBOUND + netexExportMergedFilePath));
+        assertThat(merged.keySet()).contains("_stops.xml", "_farezones.xml").doesNotContain("all-farezones.xml");
+        assertThat(merged.get("_farezones.xml")).isEqualTo(FARE_ZONES_XML);
     }
 
     /**

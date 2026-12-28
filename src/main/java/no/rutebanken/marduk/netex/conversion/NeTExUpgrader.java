@@ -23,7 +23,7 @@ import java.io.IOException;
 
 /**
  * Converts a NeTEx document from an older schema version to a newer one. See {@link NeTExConverter} for the
- * threading and memory characteristics, and {@link NeTExDowngrader} for the opposite direction.
+ * threading and memory characteristics.
  */
 public class NeTExUpgrader extends NeTExConverter {
 

@@ -41,7 +41,7 @@ class LocalDiskMardukBlobStoreRepositoryTest {
         repository.setContainerName(CONTAINER);
         createBlob("outbound/netex/rb_vyg-aggregated-netex.zip");
         createBlob("outbound/netex/rb_rut-aggregated-netex.zip");
-        createBlob("outbound/netex-dsj-new/rb_vyg-aggregated-netex.zip");
+        createBlob("outbound/netex-other/rb_vyg-aggregated-netex.zip");
     }
 
     @Test
@@ -61,21 +61,21 @@ class LocalDiskMardukBlobStoreRepositoryTest {
     @Test
     void testListBlobsWithPartialBlobNameAsPrefix() {
         Assertions.assertEquals(
-                List.of("outbound/netex-dsj-new/rb_vyg-aggregated-netex.zip"),
-                names(repository.listBlobs("outbound/netex-dsj-new/rb_vyg-")));
+                List.of("outbound/netex-other/rb_vyg-aggregated-netex.zip"),
+                names(repository.listBlobs("outbound/netex-other/rb_vyg-")));
     }
 
     @Test
     void testListBlobsWithUnknownPrefix() {
-        Assertions.assertTrue(repository.listBlobs("outbound/netex-dsj-legacy/rb_vyg-aggregated-netex.zip").getFiles().isEmpty());
+        Assertions.assertTrue(repository.listBlobs("outbound/netex-unknown/rb_vyg-aggregated-netex.zip").getFiles().isEmpty());
         Assertions.assertTrue(repository.listBlobs("outbound/netex/rb_flt-").getFiles().isEmpty());
     }
 
     @Test
     void testListBlobsWithSeveralPrefixes() {
         Assertions.assertEquals(
-                List.of("outbound/netex-dsj-new/rb_vyg-aggregated-netex.zip", "outbound/netex/rb_vyg-aggregated-netex.zip"),
-                names(repository.listBlobs(List.of("outbound/netex/rb_vyg-aggregated-netex.zip", "outbound/netex-dsj-new/rb_vyg-aggregated-netex.zip"))));
+                List.of("outbound/netex-other/rb_vyg-aggregated-netex.zip", "outbound/netex/rb_vyg-aggregated-netex.zip"),
+                names(repository.listBlobs(List.of("outbound/netex/rb_vyg-aggregated-netex.zip", "outbound/netex-other/rb_vyg-aggregated-netex.zip"))));
     }
 
     private void createBlob(String name) throws IOException {
