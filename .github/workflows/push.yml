@@ -98,7 +98,7 @@ jobs:
                  | sed 's#-Dspring.config.location=[^ ]*##')
           # An empty or truncated lift would still let the app log "using Java", so fail loudly here
           # instead of silently degrading the gate to a flagless run.
-          case "$opts" in *--enable-native-access*) ;; *) echo "::error::could not read JDK_JAVA_OPTIONS"; exit 1 ;; esac
+          case "$opts" in *-Xmx*) ;; *) echo "::error::could not read JDK_JAVA_OPTIONS"; exit 1 ;; esac
           timeout 180 docker run --rm -e JDK_JAVA_OPTIONS="$opts" marduk:smoke 2>&1 | tee smoke.log || true
           grep -q "using Java" smoke.log
 
